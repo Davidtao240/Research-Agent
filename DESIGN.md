@@ -51,8 +51,8 @@
 
 ## Typography
 
-- **UI Sans**: `'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui, -apple-system, sans-serif`
-- **Monospace**: `'JetBrains Mono', 'Cascadia Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`
+- **UI Sans**: `'IBM Plex Sans', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui, -apple-system, sans-serif`
+- **Monospace**: `'IBM Plex Mono', 'Cascadia Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`
 - **Scale** (fixed `rem` product scale): `0.75rem` (caption/badge) · `0.8125rem` (dense UI/table) · `0.875rem` (body/controls) · `0.9375rem` (panel heading) · `1.125rem` (section title) · `1.375rem` (page title)
 - **Numbers**: `font-variant-numeric: tabular-nums` on all stats, counts, versions, dates, and line numbers.
 

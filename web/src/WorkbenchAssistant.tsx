@@ -78,10 +78,12 @@ export function WorkbenchAssistant({ projectId, language, onQuickNavigate }: {
           {t(locale, 'assistant.title')}
         </strong>
         <div className="workbench-assistant-controls">
-          <button className="button outline workbench-assistant-btn" type="button"
-            aria-pressed={muted} onClick={toggleMuted}>
-            {t(locale, muted ? 'assistant.muted' : 'assistant.mute')}
-          </button>
+          {open && (
+            <button className="button outline workbench-assistant-btn" type="button"
+              aria-pressed={muted} onClick={toggleMuted}>
+              {t(locale, muted ? 'assistant.muted' : 'assistant.mute')}
+            </button>
+          )}
           <button className="button outline workbench-assistant-btn" type="button"
             aria-expanded={open} aria-controls={`${id}-body`} onClick={toggleOpen}>
             {t(locale, open ? 'assistant.collapse' : 'assistant.open')}
