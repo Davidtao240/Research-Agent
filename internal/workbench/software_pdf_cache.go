@@ -2,6 +2,7 @@ package workbench
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -15,8 +16,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -183,8 +186,17 @@ func (s *Store) saveCachedSoftwarePDF(ctx context.Context, name string, body []b
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if usage.count >= maxSoftwarePDFCacheFiles || usage.bytes+int64(len(body)+cachedPDFHeaderSize) > maxSoftwarePDFCacheBytes {
+	needBytes := int64(len(body) + cachedPDFHeaderSize)
+	if needBytes > maxSoftwarePDFCacheBytes {
 		return nil
+	}
+	if usage.count >= maxSoftwarePDFCacheFiles || usage.bytes+needBytes > maxSoftwarePDFCacheBytes {
+		if err := evictOldestPDFCache(ctx, root, name, &usage, needBytes); err != nil {
+			return err
+		}
+		if usage.count >= maxSoftwarePDFCacheFiles || usage.bytes+needBytes > maxSoftwarePDFCacheBytes {
+			return nil
+		}
 	}
 	staging := ".pending-" + pdfCacheDigest([]byte(rand.Text())) + softwarePDFCacheSuffix
 	file, err := root.OpenFile(staging, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
@@ -209,6 +221,64 @@ func (s *Store) saveCachedSoftwarePDF(ctx context.Context, name string, body []b
 type pdfCacheUsage struct {
 	bytes int64
 	count int
+}
+
+type pdfCacheEntry struct {
+	name    string
+	size    int64
+	modTime time.Time
+}
+
+// evictOldestPDFCache removes the oldest managed cache records (excluding targetName
+// and in-flight staging files) until a new record of needBytes fits within capacity.
+func evictOldestPDFCache(ctx context.Context, root *os.Root, targetName string, usage *pdfCacheUsage, needBytes int64) error {
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
+		return err
+	}
+	candidates := make([]pdfCacheEntry, 0, len(entries))
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		name := entry.Name()
+		if name == targetName || strings.HasPrefix(name, ".pending-") {
+			continue
+		}
+		key, ok := strings.CutSuffix(name, softwarePDFCacheSuffix)
+		if !ok || !validObjectDigest(key) || !entry.Type().IsRegular() {
+			continue
+		}
+		info, err := root.Lstat(name)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		candidates = append(candidates, pdfCacheEntry{
+			name:    name,
+			size:    info.Size(),
+			modTime: info.ModTime(),
+		})
+	}
+	slices.SortFunc(candidates, func(a, b pdfCacheEntry) int {
+		if c := a.modTime.Compare(b.modTime); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.name, b.name)
+	})
+	for _, item := range candidates {
+		if usage.count < maxSoftwarePDFCacheFiles && usage.bytes+needBytes <= maxSoftwarePDFCacheBytes {
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := root.Remove(item.name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		usage.count--
+		usage.bytes -= item.size
+	}
+	return nil
 }
 
 // Both accounting and cleanup operate only on managed regular cache files.
