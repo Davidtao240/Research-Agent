@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"image/png"
-	"math"
 	"strings"
 
 	"research-agent/internal/inference"
@@ -57,18 +56,14 @@ func validateGeneratedPNG(ctx context.Context, size string, body []byte) error {
 	return nil
 }
 
-// compatibleGeneratedDimensions accepts exact requested dimensions as well as
-// higher-resolution outputs from OpenAI-compatible image models that preserve
-// the requested aspect ratio (e.g. 1254x1254 for 1024x1024), while still
-// rejecting tiny placeholder images or mismatched orientations.
+// compatibleGeneratedDimensions accepts valid PNG outputs whose dimensions are
+// at least 256x256 (within validateMaterialImage's 4096px / 4MP caps). Some
+// OpenAI-compatible image models treat the requested size as a composition hint
+// and return another standard resolution (e.g. 1254x1254 or 1536x1024 for a
+// 1024x1024 request).
 func compatibleGeneratedDimensions(gotW, gotH, wantW, wantH int) bool {
 	if wantW <= 0 || wantH <= 0 || gotW < 256 || gotH < 256 {
 		return false
 	}
-	if gotW == wantW && gotH == wantH {
-		return true
-	}
-	gotRatio := float64(gotW) / float64(gotH)
-	wantRatio := float64(wantW) / float64(wantH)
-	return math.Abs(gotRatio-wantRatio) <= 0.15
+	return true
 }

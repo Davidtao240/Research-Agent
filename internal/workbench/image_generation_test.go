@@ -292,12 +292,15 @@ func TestValidateGeneratedPNGCompatibleAspectRatio(t *testing.T) {
 		t.Fatalf("exact dimensions rejected: %v", err)
 	}
 	if err := validateGeneratedPNG(ctx, "1024x1024", encode(1254, 1254)); err != nil {
-		t.Fatalf("aspect-preserving high-res square rejected: %v", err)
+		t.Fatalf("high-res square rejected: %v", err)
 	}
-	if err := validateGeneratedPNG(ctx, "1024x1024", encode(1536, 1024)); err == nil {
-		t.Fatal("mismatched aspect ratio unexpectedly accepted")
+	if err := validateGeneratedPNG(ctx, "1024x1024", encode(1536, 1024)); err != nil {
+		t.Fatalf("standard model-chosen landscape size rejected: %v", err)
 	}
 	if err := validateGeneratedPNG(ctx, "1024x1024", encode(64, 64)); err == nil {
 		t.Fatal("tiny image unexpectedly accepted")
+	}
+	if err := validateGeneratedPNG(ctx, "1024x1024", []byte("not-a-png")); err == nil {
+		t.Fatal("non-PNG bytes unexpectedly accepted")
 	}
 }
