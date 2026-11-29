@@ -18,6 +18,48 @@ import (
 //go:embed export_docx.py
 var workerScript string
 
+// Preset identifiers supported by the Word exporter.
+const (
+	PresetDefault      = "default"
+	PresetZhPaper      = "zh_paper"
+	PresetThesis       = "thesis"
+	PresetCourseReport = "course_report"
+)
+
+// ErrInvalidTemplate indicates that the supplied DOCX template could not be opened or parsed.
+var ErrInvalidTemplate = errors.New("Word 模板文件损坏或无法读取，请确认上传的是有效的 .docx 模板。")
+
+// NormalizePreset validates and normalizes a Word style preset name.
+func NormalizePreset(preset string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(preset)) {
+	case "", PresetDefault:
+		return PresetDefault, true
+	case PresetZhPaper:
+		return PresetZhPaper, true
+	case PresetThesis:
+		return PresetThesis, true
+	case PresetCourseReport:
+		return PresetCourseReport, true
+	default:
+		return "", false
+	}
+}
+
+// Meta carries optional placeholder values substituted into DOCX templates.
+type Meta struct {
+	Title    string `json:"title,omitempty"`
+	Author   string `json:"author,omitempty"`
+	Date     string `json:"date,omitempty"`
+	Abstract string `json:"abstract,omitempty"`
+}
+
+// Options configures preset formatting and optional school/journal DOCX template mapping.
+type Options struct {
+	Preset       string
+	TemplatePath string
+	Meta         Meta
+}
+
 // Export converts a UTF-8 Markdown manuscript to DOCX bytes. It supports ATX
 // headings, paragraphs, simple emphasis, inline and fenced code, flat lists,
 // and pipe tables. The worker reads the manuscript only from standard input.
@@ -25,6 +67,32 @@ var workerScript string
 // system or virtual environment site-packages.
 func Export(ctx context.Context, pythonExecutable string, source string) ([]byte, error) {
 	return exportDocument(ctx, pythonExecutable, strings.NewReader(source))
+}
+
+// ExportWithOptions converts a Markdown manuscript to DOCX using an optional style preset
+// and/or an existing DOCX template copy with placeholder substitution.
+func ExportWithOptions(ctx context.Context, pythonExecutable string, source string, opts Options) ([]byte, error) {
+	preset, ok := NormalizePreset(opts.Preset)
+	if !ok {
+		return nil, fmt.Errorf("unsupported Word preset %q", opts.Preset)
+	}
+	templatePath := strings.TrimSpace(opts.TemplatePath)
+	hasMeta := opts.Meta != (Meta{})
+	if preset == PresetDefault && templatePath == "" && !hasMeta {
+		return Export(ctx, pythonExecutable, source)
+	}
+	workerArgs := []string{"--preset", preset}
+	if templatePath != "" {
+		workerArgs = append(workerArgs, "--template", templatePath)
+	}
+	if hasMeta {
+		rawMeta, err := json.Marshal(opts.Meta)
+		if err != nil {
+			return nil, fmt.Errorf("encode Word template metadata: %w", err)
+		}
+		workerArgs = append(workerArgs, "--meta-json", string(rawMeta))
+	}
+	return exportDocument(ctx, pythonExecutable, strings.NewReader(source), workerArgs...)
 }
 
 var docxVersionPattern = regexp.MustCompile(`^[0-9][0-9A-Za-z.+-]{0,39}$`)
@@ -116,6 +184,10 @@ func exportDocument(ctx context.Context, pythonExecutable string, input io.Reade
 				return nil, errors.New("Word figure export requires Pillow in the configured Python environment")
 			case 5:
 				return nil, errors.New("Word figure export could not load the configured font file")
+			case 6:
+				return nil, ErrInvalidTemplate
+			case 7:
+				return nil, errors.New("Word export received invalid preset or template metadata")
 			}
 		}
 		return nil, fmt.Errorf("export Word document: %w", err)

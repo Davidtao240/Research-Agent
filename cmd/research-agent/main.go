@@ -109,6 +109,7 @@ func run(address, dataDir, webDir string) error {
 		WebPushPublicKey:            os.Getenv("RESEARCH_WEBPUSH_PUBLIC_KEY"),
 		WebPushPrivateKey:           os.Getenv("RESEARCH_WEBPUSH_PRIVATE_KEY"),
 		WebPushSubject:              os.Getenv("RESEARCH_WEBPUSH_SUBJECT"),
+		DocxRenderer:                os.Getenv("RESEARCH_DOCX_RENDERER"),
 	})
 	if err := store.ResumeQueuedTasks(context.Background(), model); err != nil {
 		return err

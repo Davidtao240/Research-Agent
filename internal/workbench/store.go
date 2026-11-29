@@ -70,6 +70,8 @@ type Store struct {
 	objectsDir       string
 	backupMu         sync.Mutex
 	softwarePDFCache softwarePDFCache
+	docxPagesMu      sync.Mutex
+	latexPDFMu       sync.Mutex
 }
 
 // Open creates the data directory if necessary and opens and migrates its database.

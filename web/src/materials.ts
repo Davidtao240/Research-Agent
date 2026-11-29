@@ -55,6 +55,17 @@ export interface MaterialStructuredPreview {
   truncated: boolean
 }
 
+export interface DocxPagesReceipt {
+  materialId: string
+  sourceSha256: string
+  pageCount: number
+  renderer: string
+  pdfSha256: string
+  pdfSize: number
+  pdfUrl: string
+  cached: boolean
+}
+
 export function isTableMaterialName(name: string) {
   return /\.(csv|tsv)$/i.test(name)
 }
@@ -185,4 +196,23 @@ export function materialDownloadPath(projectId: string, materialId: string) {
 
 export function materialImagePreviewPath(projectId: string, materialId: string) {
   return `${materialPath(projectId, materialId)}/image-preview`
+}
+
+function isDocxPagesReceipt(value: unknown): value is DocxPagesReceipt {
+  const rec = value as Partial<DocxPagesReceipt> | null
+  return !!rec && typeof rec.materialId === 'string'
+    && typeof rec.sourceSha256 === 'string' && /^[a-f\d]{64}$/i.test(rec.sourceSha256)
+    && typeof rec.pageCount === 'number' && Number.isSafeInteger(rec.pageCount) && rec.pageCount > 0
+    && typeof rec.renderer === 'string'
+    && typeof rec.pdfSha256 === 'string' && /^[a-f\d]{64}$/i.test(rec.pdfSha256)
+    && typeof rec.pdfSize === 'number' && Number.isSafeInteger(rec.pdfSize) && rec.pdfSize > 0
+    && typeof rec.pdfUrl === 'string' && rec.pdfUrl.length > 0
+    && typeof rec.cached === 'boolean'
+}
+
+export function renderDocxPages(projectId: string, materialId: string, signal: AbortSignal) {
+  return request(`${materialPath(projectId, materialId)}/docx-pages`, isDocxPagesReceipt, {
+    method: 'POST',
+    signal,
+  })
 }

@@ -305,3 +305,119 @@ func TestLatexExportCompileMissingCapabilityAndDiagnostics(t *testing.T) {
 		}
 	})
 }
+
+func TestLatexExportPreservesLastGoodPDFOnCompileFailure(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	project, _, err := store.createProject(ctx, createProjectInput{
+		RequestID:  "req-latex-recovery",
+		Title:      "LaTeX 失败保留成品项目",
+		TemplateID: "paper",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherProject, _, err := store.createProject(ctx, createProjectInput{
+		RequestID:  "req-latex-recovery-other",
+		Title:      "隔离项目",
+		TemplateID: "paper",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	v1, err := store.saveWorkspaceDocument(ctx, project.ProjectID, "paper/recovery.md", "", "# 第一版论文\n\n## 引言\n第一版正常内容。\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 1: Compile v1 successfully -> persists lastGoodPdf
+	okStub := createLatexStubScript(t, "fake-xelatex-good",
+		"echo %* | findstr /C:\"-no-shell-escape\" >nul || exit /b 2\r\necho %%PDF-1.4 v1-good-artifact>main.pdf\r\nexit /b 0",
+		"echo \"$*\" | grep -q -- '-no-shell-escape' || exit 2\nprintf '%%PDF-1.4 v1-good-artifact' > main.pdf\nexit 0",
+	)
+	v1Route := "http://127.0.0.1" + projectsPath + "/" + project.ProjectID + "/files/versions/" + v1.VersionID + "/latex"
+	req1 := httptest.NewRequestWithContext(ctx, http.MethodPost, v1Route, strings.NewReader(`{"preset":"zh_article","compilePdf":true}`))
+	req1.Header.Set("Content-Type", "application/json")
+	rec1 := httptest.NewRecorder()
+	NewHandler(store, nil, HandlerConfig{LatexBin: okStub}).ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("v1 compile returned %d: %s", rec1.Code, rec1.Body)
+	}
+	var resp1 latexExportResponse
+	if err := json.Unmarshal(rec1.Body.Bytes(), &resp1); err != nil {
+		t.Fatal(err)
+	}
+	if !resp1.Compiled || resp1.LastGoodPDF == nil || resp1.LastGoodPDF.VersionID != v1.VersionID || resp1.LastGoodPDF.PdfSHA256 != resp1.PdfSHA256 {
+		t.Fatalf("expected v1 compile to record lastGoodPdf, got: %+v", resp1)
+	}
+
+	// Step 2: Save v2 (e.g. referencing missing image) and fail compilation
+	v2, err := store.saveWorkspaceDocument(ctx, project.ProjectID, v1.Path, v1.SHA256, "# 第二版论文\n\n## 实验\n![实验图](missing.png)\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	failStub := createLatexStubScript(t, "fake-xelatex-missing-img",
+		"echo ! LaTeX Error: File 'missing.png' not found.\r\necho l.18 \\includegraphics{missing.png}\r\nexit /b 1",
+		"echo \"! LaTeX Error: File 'missing.png' not found.\"\necho 'l.18 \\includegraphics{missing.png}'\nexit 1",
+	)
+	v2Route := "http://127.0.0.1" + projectsPath + "/" + project.ProjectID + "/files/versions/" + v2.VersionID + "/latex"
+	req2 := httptest.NewRequestWithContext(ctx, http.MethodPost, v2Route, strings.NewReader(`{"preset":"zh_article","compilePdf":true}`))
+	req2.Header.Set("Content-Type", "application/json")
+	rec2 := httptest.NewRecorder()
+	failHandler := NewHandler(store, nil, HandlerConfig{LatexBin: failStub})
+	failHandler.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("v2 compile failure returned %d: %s", rec2.Code, rec2.Body)
+	}
+	var resp2 latexExportResponse
+	if err := json.Unmarshal(rec2.Body.Bytes(), &resp2); err != nil {
+		t.Fatal(err)
+	}
+	if resp2.Compiled || resp2.CompileError == "" || len(resp2.Diagnostics) == 0 || resp2.Diagnostics[0].Line != 18 || !strings.Contains(resp2.Diagnostics[0].Message, "missing.png") {
+		t.Fatalf("expected structured missing-image diagnostics, got: %+v", resp2)
+	}
+	if resp2.LastGoodPDF == nil || resp2.LastGoodPDF.VersionID != v1.VersionID || resp2.LastGoodPDF.SourceSHA256 != v1.SHA256 || resp2.LastGoodPDF.PdfSHA256 != resp1.PdfSHA256 {
+		t.Fatalf("expected lastGoodPdf to preserve v1 artifact, got: %+v", resp2.LastGoodPDF)
+	}
+
+	// Step 3: Download preserved lastGoodPdf via GET /files/latex-pdf?path=...
+	dlReq := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1"+resp2.LastGoodPDF.PdfURL, nil)
+	dlRec := httptest.NewRecorder()
+	failHandler.ServeHTTP(dlRec, dlReq)
+	if dlRec.Code != http.StatusOK || dlRec.Header().Get("Content-Type") != "application/pdf" ||
+		dlRec.Header().Get("X-Source-Version-ID") != v1.VersionID ||
+		dlRec.Header().Get("X-Source-SHA256") != v1.SHA256 ||
+		dlRec.Header().Get("X-PDF-SHA256") != resp1.PdfSHA256 ||
+		!strings.HasPrefix(dlRec.Body.String(), "%PDF-1.4 v1-good-artifact") {
+		t.Fatalf("preserved PDF download mismatch: code=%d headers=%v body=%q", dlRec.Code, dlRec.Header(), dlRec.Body.String())
+	}
+
+	// Step 4: Verify SHA-256 mismatch -> 409, invalid path -> 400, cross-project -> 404
+	badShaReq := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1"+resp2.LastGoodPDF.PdfURL, nil)
+	badShaReq.Header.Set("X-PDF-SHA256", strings.Repeat("0", 64))
+	badShaRec := httptest.NewRecorder()
+	failHandler.ServeHTTP(badShaRec, badShaReq)
+	if badShaRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on PDF SHA mismatch, got %d", badShaRec.Code)
+	}
+
+	badPathReq := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1"+projectsPath+"/"+project.ProjectID+"/files/latex-pdf?path=../escape.md", nil)
+	badPathRec := httptest.NewRecorder()
+	failHandler.ServeHTTP(badPathRec, badPathReq)
+	if badPathRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid path, got %d", badPathRec.Code)
+	}
+
+	isoReq := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1"+projectsPath+"/"+otherProject.ProjectID+"/files/latex-pdf?path=paper/recovery.md", nil)
+	isoRec := httptest.NewRecorder()
+	failHandler.ServeHTTP(isoRec, isoReq)
+	if isoRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on cross-project latex-pdf download, got %d", isoRec.Code)
+	}
+}

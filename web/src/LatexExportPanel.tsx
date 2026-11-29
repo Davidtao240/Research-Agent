@@ -18,6 +18,18 @@ interface LatexDiagnostic {
   message: string
 }
 
+interface LatexLastGoodPdf {
+  versionId: string
+  sourcePath: string
+  sourceSha256: string
+  preset: string
+  pdfFilename: string
+  pdfSha256: string
+  pdfSize: number
+  pdfUrl: string
+  compiledAt: string
+}
+
 interface LatexExportResponse {
   versionId: string
   sourcePath: string
@@ -34,6 +46,7 @@ interface LatexExportResponse {
   pdfBase64?: string
   compileError?: string
   diagnostics?: LatexDiagnostic[]
+  lastGoodPdf?: LatexLastGoodPdf
 }
 
 function isLatexDiagnostic(value: unknown): value is LatexDiagnostic {
@@ -43,6 +56,15 @@ function isLatexDiagnostic(value: unknown): value is LatexDiagnostic {
     && (item.sourceLine === undefined || (typeof item.sourceLine === 'number' && Number.isSafeInteger(item.sourceLine)))
 }
 
+function isLatexLastGoodPdf(value: unknown): value is LatexLastGoodPdf {
+  const item = value as Partial<LatexLastGoodPdf> | null
+  return !!item && typeof item.versionId === 'string' && typeof item.sourcePath === 'string'
+    && typeof item.sourceSha256 === 'string' && typeof item.preset === 'string'
+    && typeof item.pdfFilename === 'string' && typeof item.pdfSha256 === 'string'
+    && typeof item.pdfSize === 'number' && Number.isSafeInteger(item.pdfSize) && item.pdfSize > 0
+    && typeof item.pdfUrl === 'string' && typeof item.compiledAt === 'string'
+}
+
 function isLatexExportResponse(value: unknown): value is LatexExportResponse {
   const resp = value as Partial<LatexExportResponse> | null
   return !!resp && typeof resp.versionId === 'string' && typeof resp.sourceSha256 === 'string'
@@ -50,6 +72,7 @@ function isLatexExportResponse(value: unknown): value is LatexExportResponse {
     && typeof resp.texContent === 'string' && typeof resp.bibContent === 'string'
     && typeof resp.texSha256 === 'string' && typeof resp.compiled === 'boolean'
     && (resp.diagnostics === undefined || (Array.isArray(resp.diagnostics) && resp.diagnostics.every(isLatexDiagnostic)))
+    && (resp.lastGoodPdf === undefined || isLatexLastGoodPdf(resp.lastGoodPdf))
 }
 
 function downloadBlob(blob: Blob, filename: string) {
@@ -234,6 +257,20 @@ export function LatexExportPanel({ projectId, file, dirty, onSavedTex, onJumpToL
           <p className="workspace-note">PDF SHA-256 <code>{result.pdfSha256.slice(0, 12)}</code> · 大小 {result.pdfSize} 字节</p>
         )}
         {result.compileError && <p className="form-error" role="alert">{result.compileError}</p>}
+        {!result.compiled && result.lastGoodPdf && (
+          <div className="workspace-last-good-pdf" role="status">
+            <p className="workspace-note">
+              已保留上次成功编译的 PDF 成品 · 来源版本 <code>{result.lastGoodPdf.versionId.slice(0, 12)}</code> ·
+              源 SHA-256 <code>{result.lastGoodPdf.sourceSha256.slice(0, 12)}</code> ·
+              PDF 大小 {result.lastGoodPdf.pdfSize} 字节
+            </p>
+            <div className="workspace-actions">
+              <a className="button primary" href={result.lastGoodPdf.pdfUrl} download={result.lastGoodPdf.pdfFilename}>
+                下载上次成功编译的 PDF
+              </a>
+            </div>
+          </div>
+        )}
         {result.diagnostics && result.diagnostics.length > 0 && (
           <div className="workspace-diagnostics">
             <h6>编译诊断（点击行号定位编辑器）</h6>

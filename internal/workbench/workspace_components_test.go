@@ -21,7 +21,7 @@ func TestWorkspaceComponentsReportConfigurationAndReadiness(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 
-	expectedIDs := []string{"pdf.preview", "docx.export", "pdf.software.export", "latex.compiler", "script.python"}
+	expectedIDs := []string{"pdf.preview", "docx.export", "pdf.software.export", "latex.compiler", "script.python", "docx.render.pages"}
 
 	check := func(assets fs.FS, config HandlerConfig) []workspaceComponent {
 		t.Helper()
@@ -31,7 +31,7 @@ func TestWorkspaceComponentsReportConfigurationAndReadiness(t *testing.T) {
 		if response.Code != http.StatusOK || response.Header().Get("Cache-Control") != "no-store" {
 			t.Fatalf("component check returned %d: %s", response.Code, response.Body)
 		}
-		for _, pathValue := range []string{config.WordPython, config.SoftwarePDFFont, config.LatexBin, config.ScriptPython} {
+		for _, pathValue := range []string{config.WordPython, config.SoftwarePDFFont, config.LatexBin, config.ScriptPython, config.DocxRenderer} {
 			if pathValue != "" && strings.Contains(response.Body.String(), filepath.Base(pathValue)) {
 				t.Fatalf("component check exposed a deployment path %q: %s", filepath.Base(pathValue), response.Body)
 			}
@@ -55,7 +55,7 @@ func TestWorkspaceComponentsReportConfigurationAndReadiness(t *testing.T) {
 		}
 		return values
 	}
-	if got := statuses(check(nil, HandlerConfig{})); !slices.Equal(got, []string{"unavailable", "unconfigured", "unconfigured", "unconfigured", "unconfigured"}) {
+	if got := statuses(check(nil, HandlerConfig{})); !slices.Equal(got, []string{"unavailable", "unconfigured", "unconfigured", "unconfigured", "unconfigured", "unconfigured"}) {
 		t.Fatalf("unconfigured component states: %v", got)
 	}
 
@@ -74,8 +74,9 @@ func TestWorkspaceComponentsReportConfigurationAndReadiness(t *testing.T) {
 		SoftwarePDFFont: filepath.Join(missingDirectory, "missing-font.ttf"),
 		LatexBin:        filepath.Join(missingDirectory, "missing-xelatex.exe"),
 		ScriptPython:    filepath.Join(missingDirectory, "missing-script-python.exe"),
+		DocxRenderer:    filepath.Join(missingDirectory, "missing-soffice.exe"),
 	})
-	if got := statuses(missing); !slices.Equal(got, []string{"ready", "unavailable", "unavailable", "unavailable", "unavailable"}) {
+	if got := statuses(missing); !slices.Equal(got, []string{"ready", "unavailable", "unavailable", "unavailable", "unavailable", "unavailable"}) {
 		t.Fatalf("missing component states: %v", got)
 	}
 	var pdfBytes int64
@@ -88,7 +89,7 @@ func TestWorkspaceComponentsReportConfigurationAndReadiness(t *testing.T) {
 		t.Fatalf("PDF resource report did not match the files: %+v", missing[0])
 	}
 
-	t.Run("available latex and script python stubs", func(t *testing.T) {
+	t.Run("available latex, script python and docx renderer stubs", func(t *testing.T) {
 		latexStub := createLatexStubScript(t, "secret-tex-engine",
 			"echo XeTeX 3.141592653-2.6",
 			"echo 'XeTeX 3.141592653-2.6'",
@@ -97,12 +98,19 @@ func TestWorkspaceComponentsReportConfigurationAndReadiness(t *testing.T) {
 			"echo Python 3.12.4",
 			"echo 'Python 3.12.4'",
 		)
-		got := check(assets, HandlerConfig{LatexBin: latexStub, ScriptPython: pythonStub})
+		docxStub := createLatexStubScript(t, "secret-docx-renderer",
+			"echo LibreOffice 24.8.1.2",
+			"echo 'LibreOffice 24.8.1.2'",
+		)
+		got := check(assets, HandlerConfig{LatexBin: latexStub, ScriptPython: pythonStub, DocxRenderer: docxStub})
 		if got[3].Status != "ready" || got[3].Version != "3.141592653-2.6" {
 			t.Fatalf("unexpected latex compiler component: %+v", got[3])
 		}
 		if got[4].Status != "ready" || got[4].Version != "3.12.4" {
 			t.Fatalf("unexpected script python component: %+v", got[4])
+		}
+		if got[5].Status != "ready" || got[5].Version != "24.8.1.2" {
+			t.Fatalf("unexpected docx renderer component: %+v", got[5])
 		}
 	})
 

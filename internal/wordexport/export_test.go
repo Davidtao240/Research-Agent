@@ -112,3 +112,152 @@ assert trailing.text == 'Trailing text with a control: \ufffd'
 		t.Fatalf("reopen Word document: %v\n%s", err, log)
 	}
 }
+
+func TestWordExportPresetNormalizationAndValidation(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+		ok   bool
+	}{
+		{"", PresetDefault, true},
+		{"default", PresetDefault, true},
+		{"zh_paper", PresetZhPaper, true},
+		{"THESIS", PresetThesis, true},
+		{"course_report", PresetCourseReport, true},
+		{"unknown_preset", "", false},
+	} {
+		got, ok := NormalizePreset(tc.in)
+		if ok != tc.ok || got != tc.want {
+			t.Fatalf("NormalizePreset(%q) = (%q, %v), want (%q, %v)", tc.in, got, ok, tc.want, tc.ok)
+		}
+	}
+	if _, err := ExportWithOptions(context.Background(), "unused-python", "body", Options{Preset: "bad"}); err == nil {
+		t.Fatal("expected error for unsupported preset")
+	}
+}
+
+func TestWordExportPresetsAndTemplateMapping(t *testing.T) {
+	python := os.Getenv("WORDEXPORT_TEST_PYTHON")
+	if python == "" {
+		t.Skip("set WORDEXPORT_TEST_PYTHON to a Python executable with python-docx")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	markdown := "# 研究正文标题\n\n这是正文段落，包含**加粗**内容。\n\n| 指标 | 数值 |\n| --- | --- |\n| 精度 | 98.5% |\n"
+
+	for _, preset := range []string{PresetZhPaper, PresetThesis, PresetCourseReport} {
+		t.Run("preset_"+preset, func(t *testing.T) {
+			output, err := ExportWithOptions(ctx, python, markdown, Options{Preset: preset})
+			if err != nil {
+				t.Fatalf("export preset %s: %v", preset, err)
+			}
+			const verifyPreset = `
+from io import BytesIO
+import sys
+from docx import Document
+from docx.oxml.ns import qn
+
+preset = sys.argv[1]
+doc = Document(BytesIO(sys.stdin.buffer.read()))
+normal = doc.styles['Normal']
+assert normal.paragraph_format.line_spacing == 1.5, normal.paragraph_format.line_spacing
+assert normal.element.rPr.rFonts.get(qn('w:eastAsia')) == 'SimSun'
+h1 = doc.styles['Heading 1']
+assert h1.element.rPr.rFonts.get(qn('w:eastAsia')) == 'SimHei'
+if preset == 'thesis':
+    assert abs(doc.sections[0].left_margin.cm - 3.0) < 0.05
+assert len(doc.tables) == 1
+tbl_borders = doc.tables[0]._tbl.tblPr.find(qn('w:tblBorders'))
+assert tbl_borders is not None
+assert tbl_borders.find(qn('w:top')).get(qn('w:val')) == 'single'
+assert tbl_borders.find(qn('w:bottom')).get(qn('w:val')) == 'single'
+assert tbl_borders.find(qn('w:insideV')).get(qn('w:val')) == 'none'
+footer_xml = doc.sections[0].footer._element.xml
+assert 'PAGE' in footer_xml
+`
+			cmd := exec.CommandContext(ctx, python, "-I", "-B", "-c", verifyPreset, preset)
+			cmd.Env = pythonEnvironment(os.Environ())
+			cmd.Stdin = bytes.NewReader(output)
+			if log, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("verify preset %s: %v\n%s", preset, err, log)
+			}
+		})
+	}
+
+	t.Run("template_placeholders_and_corrupt_rejection", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		tplPath := filepath.Join(tmpDir, "school-template.docx")
+		const makeTemplate = `
+import sys
+from docx import Document
+
+doc = Document()
+doc.sections[0].header.paragraphs[0].text = '某高校学位论文页眉 - {{title}}'
+doc.sections[0].footer.paragraphs[0].text = '保密级别：公开'
+p = doc.add_paragraph()
+p.add_run('题')
+p.add_run('目：{{')
+p.add_run('title}}')
+table = doc.add_table(rows=2, cols=2)
+table.cell(0, 0).text = '作者'
+table.cell(0, 1).text = '{{author}}'
+table.cell(1, 0).text = '日期'
+table.cell(1, 1).text = '{{date}}'
+doc.add_paragraph('摘要：{{abstract}}')
+doc.add_paragraph('{{body}}')
+doc.save(sys.argv[1])
+`
+		mk := exec.CommandContext(ctx, python, "-I", "-B", "-c", makeTemplate, tplPath)
+		mk.Env = pythonEnvironment(os.Environ())
+		if log, err := mk.CombinedOutput(); err != nil {
+			t.Fatalf("build template: %v\n%s", err, log)
+		}
+
+		output, err := ExportWithOptions(ctx, python, markdown, Options{
+			Preset:       PresetThesis,
+			TemplatePath: tplPath,
+			Meta: Meta{
+				Title:    "基于确定性校验的论文排版研究",
+				Author:   "张明",
+				Date:     "2026-11-29",
+				Abstract: "本文验证学校模板占位映射。",
+			},
+		})
+		if err != nil {
+			t.Fatalf("export with template: %v", err)
+		}
+
+		const verifyTemplate = `
+from io import BytesIO
+import sys
+from docx import Document
+
+doc = Document(BytesIO(sys.stdin.buffer.read()))
+assert '基于确定性校验的论文排版研究' in doc.sections[0].header.paragraphs[0].text
+assert doc.sections[0].footer.paragraphs[0].text == '保密级别：公开'
+texts = [p.text for p in doc.paragraphs]
+assert any('题目：基于确定性校验的论文排版研究' in t for t in texts), texts
+assert any('摘要：本文验证学校模板占位映射。' in t for t in texts), texts
+assert any('研究正文标题' in t for t in texts), texts
+assert not any('{{' in t for t in texts), texts
+assert doc.tables[0].cell(0, 1).text == '张明'
+assert doc.tables[0].cell(1, 1).text == '2026-11-29'
+assert len(doc.tables) == 2
+`
+		check := exec.CommandContext(ctx, python, "-I", "-B", "-c", verifyTemplate)
+		check.Env = pythonEnvironment(os.Environ())
+		check.Stdin = bytes.NewReader(output)
+		if log, err := check.CombinedOutput(); err != nil {
+			t.Fatalf("verify template output: %v\n%s", err, log)
+		}
+
+		badTpl := filepath.Join(tmpDir, "corrupt.docx")
+		if err := os.WriteFile(badTpl, []byte("not-a-valid-zip"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ExportWithOptions(ctx, python, markdown, Options{Preset: PresetThesis, TemplatePath: badTpl}); !errors.Is(err, ErrInvalidTemplate) {
+			t.Fatalf("corrupt template error = %v, want ErrInvalidTemplate", err)
+		}
+	})
+}

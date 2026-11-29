@@ -5,11 +5,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -19,6 +23,8 @@ import (
 	"strings"
 	"time"
 )
+
+const latexPDFCacheDir = "latex-pdf-cache"
 
 const (
 	latexPresetZhArticle       = "zh_article"
@@ -38,6 +44,30 @@ type latexExportRequest struct {
 	CompilePDF bool   `json:"compilePdf"`
 }
 
+type latexLastGoodPDF struct {
+	VersionID    string `json:"versionId"`
+	SourcePath   string `json:"sourcePath"`
+	SourceSHA256 string `json:"sourceSha256"`
+	Preset       string `json:"preset"`
+	PdfFilename  string `json:"pdfFilename"`
+	PdfSHA256    string `json:"pdfSha256"`
+	PdfSize      int    `json:"pdfSize"`
+	PdfURL       string `json:"pdfUrl"`
+	CompiledAt   string `json:"compiledAt"`
+}
+
+type latexLastGoodRecord struct {
+	ProjectID    string `json:"projectId"`
+	VersionID    string `json:"versionId"`
+	SourcePath   string `json:"sourcePath"`
+	SourceSHA256 string `json:"sourceSha256"`
+	Preset       string `json:"preset"`
+	PdfFilename  string `json:"pdfFilename"`
+	PdfSHA256    string `json:"pdfSha256"`
+	PdfSize      int    `json:"pdfSize"`
+	CompiledAt   string `json:"compiledAt"`
+}
+
 type latexExportResponse struct {
 	VersionID    string            `json:"versionId"`
 	SourcePath   string            `json:"sourcePath"`
@@ -54,6 +84,7 @@ type latexExportResponse struct {
 	PdfBase64    string            `json:"pdfBase64,omitempty"`
 	CompileError string            `json:"compileError,omitempty"`
 	Diagnostics  []latexDiagnostic `json:"diagnostics,omitempty"`
+	LastGoodPDF  *latexLastGoodPDF `json:"lastGoodPdf,omitempty"`
 }
 
 var (
@@ -108,6 +139,151 @@ func (s *Store) registerLatex(mux *http.ServeMux, latexBin string) {
 	zipRoute := route + "/zip"
 	mux.HandleFunc("POST "+zipRoute, s.handleLatexExport(latexBin, true))
 	mux.HandleFunc(zipRoute, methodNotAllowed("POST"))
+	lastGoodRoute := projectsPath + "/{id}/files/latex-pdf"
+	mux.HandleFunc("GET "+lastGoodRoute, s.handleLatexLastGoodPDF)
+	mux.HandleFunc(lastGoodRoute, methodNotAllowed("GET, HEAD"))
+}
+
+func latexLastGoodKey(projectID, filePath string) string {
+	sum := sha256.Sum256([]byte("latex-last-good-v1\x00" + projectID + "\x00" + filePath))
+	return hex.EncodeToString(sum[:])
+}
+
+func latexLastGoodURL(projectID, filePath string) string {
+	return fmt.Sprintf("%s/%s/files/latex-pdf?path=%s",
+		projectsPath, url.PathEscape(projectID), url.QueryEscape(filePath))
+}
+
+func (s *Store) latexLastGoodDir() string {
+	return filepath.Join(filepath.Dir(s.objectsDir), latexPDFCacheDir)
+}
+
+func (s *Store) saveLatexLastGoodPDF(projectID string, file WorkspaceFile, preset string, pdfBytes []byte) (latexLastGoodPDF, error) {
+	key := latexLastGoodKey(projectID, file.Path)
+	rec := latexLastGoodRecord{
+		ProjectID:    projectID,
+		VersionID:    file.VersionID,
+		SourcePath:   file.Path,
+		SourceSHA256: file.SHA256,
+		Preset:       preset,
+		PdfFilename:  pdfFilenameFor(file.Path),
+		PdfSHA256:    fmt.Sprintf("%x", sha256.Sum256(pdfBytes)),
+		PdfSize:      len(pdfBytes),
+		CompiledAt:   time.Now().UTC().Format(createdAtLayout),
+	}
+	metaRaw, err := json.Marshal(rec)
+	if err != nil {
+		return latexLastGoodPDF{}, err
+	}
+	s.latexPDFMu.Lock()
+	defer s.latexPDFMu.Unlock()
+	dir := s.latexLastGoodDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return latexLastGoodPDF{}, err
+	}
+	pdfTmp := filepath.Join(dir, "."+key+".pdf.tmp")
+	if err := os.WriteFile(pdfTmp, pdfBytes, 0o600); err != nil {
+		return latexLastGoodPDF{}, err
+	}
+	if err := os.Rename(pdfTmp, filepath.Join(dir, key+".pdf")); err != nil {
+		_ = os.Remove(pdfTmp)
+		return latexLastGoodPDF{}, err
+	}
+	metaTmp := filepath.Join(dir, "."+key+".json.tmp")
+	if err := os.WriteFile(metaTmp, metaRaw, 0o600); err != nil {
+		return latexLastGoodPDF{}, err
+	}
+	if err := os.Rename(metaTmp, filepath.Join(dir, key+".json")); err != nil {
+		_ = os.Remove(metaTmp)
+		return latexLastGoodPDF{}, err
+	}
+	return latexLastGoodPDF{
+		VersionID:    rec.VersionID,
+		SourcePath:   rec.SourcePath,
+		SourceSHA256: rec.SourceSHA256,
+		Preset:       rec.Preset,
+		PdfFilename:  rec.PdfFilename,
+		PdfSHA256:    rec.PdfSHA256,
+		PdfSize:      rec.PdfSize,
+		PdfURL:       latexLastGoodURL(projectID, file.Path),
+		CompiledAt:   rec.CompiledAt,
+	}, nil
+}
+
+func (s *Store) loadLatexLastGoodPDF(projectID, filePath string) (latexLastGoodPDF, []byte, bool) {
+	key := latexLastGoodKey(projectID, filePath)
+	s.latexPDFMu.Lock()
+	defer s.latexPDFMu.Unlock()
+	dir := s.latexLastGoodDir()
+	metaRaw, err := os.ReadFile(filepath.Join(dir, key+".json"))
+	if err != nil {
+		return latexLastGoodPDF{}, nil, false
+	}
+	var rec latexLastGoodRecord
+	if err := json.Unmarshal(metaRaw, &rec); err != nil {
+		return latexLastGoodPDF{}, nil, false
+	}
+	if rec.ProjectID != projectID || rec.SourcePath != filePath || !validObjectDigest(rec.PdfSHA256) || rec.PdfSize <= 0 {
+		return latexLastGoodPDF{}, nil, false
+	}
+	pdfBytes, err := os.ReadFile(filepath.Join(dir, key+".pdf"))
+	if err != nil || len(pdfBytes) != rec.PdfSize {
+		return latexLastGoodPDF{}, nil, false
+	}
+	if fmt.Sprintf("%x", sha256.Sum256(pdfBytes)) != rec.PdfSHA256 {
+		return latexLastGoodPDF{}, nil, false
+	}
+	return latexLastGoodPDF{
+		VersionID:    rec.VersionID,
+		SourcePath:   rec.SourcePath,
+		SourceSHA256: rec.SourceSHA256,
+		Preset:       rec.Preset,
+		PdfFilename:  rec.PdfFilename,
+		PdfSHA256:    rec.PdfSHA256,
+		PdfSize:      rec.PdfSize,
+		PdfURL:       latexLastGoodURL(projectID, filePath),
+		CompiledAt:   rec.CompiledAt,
+	}, pdfBytes, true
+}
+
+func (s *Store) handleLatexLastGoodPDF(w http.ResponseWriter, r *http.Request) {
+	ctx, projectID := r.Context(), r.PathValue("id")
+	if _, err := s.getProject(ctx, projectID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "项目不存在。")
+			return
+		}
+		writeStoreError(w, "read project for latex pdf", err)
+		return
+	}
+	filePath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if !validWorkspacePath(filePath) {
+		writeError(w, http.StatusBadRequest, "INVALID_INPUT", "请提供有效的工作区稿件路径。")
+		return
+	}
+	lastGood, pdfBytes, ok := s.loadLatexLastGoodPDF(projectID, filePath)
+	if !ok {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "当前稿件尚无成功编译的 PDF 成品。")
+		return
+	}
+	expectedPDFSHA := strings.TrimSpace(r.Header.Get("X-PDF-SHA256"))
+	if expectedPDFSHA == "" {
+		expectedPDFSHA = strings.TrimSpace(r.URL.Query().Get("sha256"))
+	}
+	if expectedPDFSHA != "" && !strings.EqualFold(expectedPDFSHA, lastGood.PdfSHA256) {
+		writeError(w, http.StatusConflict, "PDF_MISMATCH", "请求的 PDF 摘要与当前保留的成功编译成品不一致。")
+		return
+	}
+	w.Header().Set("Content-Type", "application/pdf")
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": lastGood.PdfFilename}))
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Source-Version-ID", lastGood.VersionID)
+	w.Header().Set("X-Source-SHA256", lastGood.SourceSHA256)
+	w.Header().Set("X-PDF-SHA256", lastGood.PdfSHA256)
+	w.Header().Set("Content-Length", strconv.Itoa(len(pdfBytes)))
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(pdfBytes)
+	}
 }
 
 func (s *Store) handleLatexExport(latexBin string, asZip bool) http.HandlerFunc {
@@ -183,6 +359,9 @@ func (s *Store) handleLatexExport(latexBin string, asZip bool) http.HandlerFunc 
 		}
 
 		if !input.CompilePDF {
+			if lastGood, _, ok := s.loadLatexLastGoodPDF(projectID, file.Path); ok {
+				resp.LastGoodPDF = &lastGood
+			}
 			writeJSON(w, http.StatusOK, resp)
 			return
 		}
@@ -205,6 +384,9 @@ func (s *Store) handleLatexExport(latexBin string, asZip bool) http.HandlerFunc 
 		if compileErr != nil {
 			resp.Compiled = false
 			resp.CompileError = compileErr.Error()
+			if lastGood, _, ok := s.loadLatexLastGoodPDF(projectID, file.Path); ok {
+				resp.LastGoodPDF = &lastGood
+			}
 			writeJSON(w, http.StatusOK, resp)
 			return
 		}
@@ -213,6 +395,9 @@ func (s *Store) handleLatexExport(latexBin string, asZip bool) http.HandlerFunc 
 		resp.PdfSHA256 = fmt.Sprintf("%x", sha256.Sum256(pdfBytes))
 		resp.PdfSize = len(pdfBytes)
 		resp.PdfBase64 = base64.StdEncoding.EncodeToString(pdfBytes)
+		if savedGood, err := s.saveLatexLastGoodPDF(projectID, file, preset, pdfBytes); err == nil {
+			resp.LastGoodPDF = &savedGood
+		}
 		writeJSON(w, http.StatusOK, resp)
 	}
 }

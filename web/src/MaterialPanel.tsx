@@ -8,9 +8,9 @@ import { MaterialImageReview } from './MaterialImageReview'
 import {
   archiveFormatLabel, deleteMaterial, getMaterialPreview, getMaterialStructuredPreview, getMaterialTablePreview,
   isStructuredPreviewMaterialName, isTableMaterialName,
-  listMaterials, materialDownloadPath, materialImagePreviewPath, uploadMaterial,
+  listMaterials, materialDownloadPath, materialImagePreviewPath, renderDocxPages, uploadMaterial,
 } from './materials'
-import type { Material, MaterialPreview, MaterialStructuredPreview, MaterialTablePreview } from './materials'
+import type { DocxPagesReceipt, Material, MaterialPreview, MaterialStructuredPreview, MaterialTablePreview } from './materials'
 import { PdfPreview } from './PdfPreview'
 import { WordPreview } from './WordPreviewQuote'
 import { WorkspaceBundleAdd } from './WorkspaceBundle'
@@ -29,6 +29,7 @@ type ListStatus = ReadStatus | { kind: 'ready' }
 type PreviewStatus = ReadStatus | { kind: 'ready'; preview: MaterialPreview }
 type TablePreviewStatus = ReadStatus | { kind: 'ready'; preview: MaterialTablePreview }
 type StructuredPreviewStatus = ReadStatus | { kind: 'ready'; preview: MaterialStructuredPreview }
+type DocxPagesStatus = ReadStatus | { kind: 'ready'; receipt: DocxPagesReceipt }
 type UploadFailure = { name: string; message: string; file?: File }
 
 function formatSize(size: number) {
@@ -241,6 +242,51 @@ function MaterialStructuredPreviewContent({ projectId, material }: { projectId: 
   )
 }
 
+function DocxPagesPreviewContent({ projectId, material, quoteBlocked, onPdfQuote }: {
+  projectId: string
+  material: Material
+  quoteBlocked: boolean
+  onPdfQuote?: (page: number, text: string) => void
+}) {
+  const [status, setStatus] = useState<DocxPagesStatus>({ kind: 'loading' })
+  const [attempt, setAttempt] = useState(0)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(65_000)])
+    void renderDocxPages(projectId, material.materialId, signal).then((receipt) => {
+      if (!controller.signal.aborted) setStatus({ kind: 'ready', receipt })
+    }).catch((error: unknown) => {
+      if (!controller.signal.aborted) setStatus({ kind: 'error', message: errorMessage(error) })
+    })
+    return () => controller.abort()
+  }, [projectId, material.materialId, attempt])
+
+  if (status.kind === 'loading') return <p className="material-note" role="status">正在渲染 DOCX 真分页 PDF（最多等待 60 秒）…</p>
+  if (status.kind === 'error') return (
+    <div className="request-error">
+      <p role="alert">{status.message}</p>
+      <button className="button outline" type="button" onClick={() => {
+        setStatus({ kind: 'loading' })
+        setAttempt((value) => value + 1)
+      }}>重试真分页渲染</button>
+    </div>
+  )
+
+  const { receipt } = status
+  return (
+    <div className="material-docx-pages" aria-label={`DOCX 真分页预览：${material.name}`}>
+      <p className="material-note" role="status">
+        真实分页：共 {receipt.pageCount} 页 · 渲染器 <code>{receipt.renderer}</code> ·{' '}
+        {receipt.cached ? '命中缓存' : '本次新渲染'} · PDF 大小 {formatSize(receipt.pdfSize)} ·{' '}
+        PDF SHA-256 <code title={receipt.pdfSha256}>{receipt.pdfSha256.slice(0, 8)}</code>
+      </p>
+      <PdfPreview url={`${receipt.pdfUrl}?sourceSha256=${encodeURIComponent(receipt.sourceSha256)}`}
+        quoteBlocked={quoteBlocked} onQuote={onPdfQuote} />
+    </div>
+  )
+}
+
 interface MaterialPanelProps {
   projectId: string
   onReference?: (material: Material) => void
@@ -266,6 +312,7 @@ export function MaterialPanel({ projectId, onReference, onPdfQuote, onWordQuote,
   const [query, setQuery] = useState('')
   const [pageRequest, setPageRequest] = useState<{ q: string; cursor?: string }>({ q: '' })
   const [previewId, setPreviewId] = useState<string>()
+  const [docxPagesId, setDocxPagesId] = useState<string>()
   const [tablePreviewId, setTablePreviewId] = useState<string>()
   const [structuredPreviewId, setStructuredPreviewId] = useState<string>()
   const [confirmRemoveId, setConfirmRemoveId] = useState<string>()
@@ -406,6 +453,7 @@ export function MaterialPanel({ projectId, onReference, onPdfQuote, onWordQuote,
       await deleteMaterial(projectId, material.materialId, signal)
       setItems((current) => current.filter((item) => item.materialId !== material.materialId))
       if (previewId === material.materialId) setPreviewId(undefined)
+      if (docxPagesId === material.materialId) setDocxPagesId(undefined)
       if (tablePreviewId === material.materialId) setTablePreviewId(undefined)
       if (structuredPreviewId === material.materialId) setStructuredPreviewId(undefined)
       if (imageReviewId === material.materialId) setImageReviewId(undefined)
@@ -487,6 +535,8 @@ export function MaterialPanel({ projectId, onReference, onPdfQuote, onWordQuote,
         {items.map((material) => {
           const isOpen = previewId === material.materialId
           const previewRegion = `${headingId}-preview-${material.materialId}`
+          const isDocxPagesOpen = docxPagesId === material.materialId
+          const docxPagesRegion = `${headingId}-docx-pages-${material.materialId}`
           const isPdf = material.format === 'pdf'
           const isWord = material.format === 'word'
           const isArchive = material.format === 'archive'
@@ -540,6 +590,12 @@ export function MaterialPanel({ projectId, onReference, onPdfQuote, onWordQuote,
                 {canPreview && <button className="button outline" type="button"
                   aria-label={`${previewLabel}：${material.name}`} aria-expanded={isOpen} aria-controls={previewRegion}
                   aria-describedby={wordScopeId} onClick={() => setPreviewId(isOpen ? undefined : material.materialId)}>{previewLabel}</button>}
+                {isWord && <button className="button outline" type="button"
+                  aria-label={`${isDocxPagesOpen ? '收起真分页预览' : '真分页预览'}：${material.name}`}
+                  aria-expanded={isDocxPagesOpen} aria-controls={docxPagesRegion}
+                  onClick={() => setDocxPagesId(isDocxPagesOpen ? undefined : material.materialId)}>
+                  {isDocxPagesOpen ? '收起真分页预览' : '真分页预览'}
+                </button>}
                 <a className="button outline" href={downloadPath}
                   aria-label={`下载原件：${material.name}`} download>下载原件</a>
                 <WorkspaceBundleAdd item={{ kind: 'material', id: material.materialId, name: material.name, size: material.size }}
@@ -590,6 +646,11 @@ export function MaterialPanel({ projectId, onReference, onPdfQuote, onWordQuote,
               </div>}
               {canViewImage && <div className="material-preview" id={reviewRegion} hidden={!reviewOpen}>
                 {reviewOpen && <MaterialImageReview projectId={projectId} material={material} />}
+              </div>}
+              {isWord && <div className="material-preview" id={docxPagesRegion} hidden={!isDocxPagesOpen}>
+                {isDocxPagesOpen && <DocxPagesPreviewContent projectId={projectId} material={material}
+                  quoteBlocked={atLimit}
+                  onPdfQuote={onPdfQuote && ((page, text) => onPdfQuote(material, page, text))} />}
               </div>}
               {canPreview && <div className="material-preview" id={previewRegion} hidden={!isOpen}>
                 {isOpen && (isPdf ? (
