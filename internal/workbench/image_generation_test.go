@@ -278,3 +278,26 @@ func TestImageGenerationKeepsRequestAndMaterialAcrossRestart(t *testing.T) {
 		t.Fatalf("restored redraw lost its lineage or dispatched again: %+v, calls %d", copiedRedraw, calls.Load())
 	}
 }
+
+func TestValidateGeneratedPNGCompatibleAspectRatio(t *testing.T) {
+	ctx := t.Context()
+	encode := func(w, h int) []byte {
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, image.NewGray(image.Rect(0, 0, w, h))); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	if err := validateGeneratedPNG(ctx, "1024x1024", encode(1024, 1024)); err != nil {
+		t.Fatalf("exact dimensions rejected: %v", err)
+	}
+	if err := validateGeneratedPNG(ctx, "1024x1024", encode(1254, 1254)); err != nil {
+		t.Fatalf("aspect-preserving high-res square rejected: %v", err)
+	}
+	if err := validateGeneratedPNG(ctx, "1024x1024", encode(1536, 1024)); err == nil {
+		t.Fatal("mismatched aspect ratio unexpectedly accepted")
+	}
+	if err := validateGeneratedPNG(ctx, "1024x1024", encode(64, 64)); err == nil {
+		t.Fatal("tiny image unexpectedly accepted")
+	}
+}

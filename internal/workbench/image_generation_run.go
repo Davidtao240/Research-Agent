@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"image/png"
+	"math"
 	"strings"
 
 	"research-agent/internal/inference"
@@ -44,7 +45,7 @@ func validateGeneratedPNG(ctx context.Context, size string, body []byte) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if err != nil || config.Width != width || config.Height != height {
+	if err != nil || !compatibleGeneratedDimensions(config.Width, config.Height, width, height) {
 		return errImageGenerationOutput
 	}
 	if err := validateMaterialImage(ctx, "png", body); err != nil {
@@ -54,4 +55,20 @@ func validateGeneratedPNG(ctx context.Context, size string, body []byte) error {
 		return errImageGenerationOutput
 	}
 	return nil
+}
+
+// compatibleGeneratedDimensions accepts exact requested dimensions as well as
+// higher-resolution outputs from OpenAI-compatible image models that preserve
+// the requested aspect ratio (e.g. 1254x1254 for 1024x1024), while still
+// rejecting tiny placeholder images or mismatched orientations.
+func compatibleGeneratedDimensions(gotW, gotH, wantW, wantH int) bool {
+	if wantW <= 0 || wantH <= 0 || gotW < 256 || gotH < 256 {
+		return false
+	}
+	if gotW == wantW && gotH == wantH {
+		return true
+	}
+	gotRatio := float64(gotW) / float64(gotH)
+	wantRatio := float64(wantW) / float64(wantH)
+	return math.Abs(gotRatio-wantRatio) <= 0.15
 }
