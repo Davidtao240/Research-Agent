@@ -177,6 +177,8 @@ func (api workflows) change(action string) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "INVALID_INPUT", "请核对工作流可选跳过步骤或单步重试次数（1 至 5 次）。")
 		case errors.Is(err, errWorkflowContest):
 			writeError(w, http.StatusBadRequest, "INVALID_INPUT", "请选择公开目录中的数学建模赛事规格。")
+		case errors.Is(err, errWorkflowEvidenceTask):
+			writeError(w, http.StatusUnprocessableEntity, "INVALID_EVIDENCE_TASK", "请选择当前项目中已完成且有效的配对计算任务（最多 8 项）。")
 		case errors.Is(err, errWorkflowRetryBudget):
 			writeError(w, http.StatusConflict, "WORKFLOW_RETRY_BUDGET_EXCEEDED", "该步骤已达到本轮设定的重试上限。可跳过可选步骤、取消本轮或开启新一轮。")
 		case err != nil:

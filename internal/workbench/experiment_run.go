@@ -71,6 +71,9 @@ func (s *Store) generateWorkflowResult(ctx context.Context, model *inference.Cli
 		}
 		input += source
 	}
+	if evidenceContext := formatWorkflowEvidenceTasksContext(options); evidenceContext != "" {
+		input += evidenceContext
+	}
 	if key == topicWorkflow {
 		return s.generateTopicStep(ctx, model, task, input, evidence, options, selectedNumber)
 	}
