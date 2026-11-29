@@ -1,8 +1,23 @@
+/* ==========================================================================
+   Manuscript Version Line-by-Line Diff View
+   ========================================================================== */
+
 .workspace-diff { min-inline-size: 0; }
-.workspace-diff > summary { color: var(--green); font-weight: 650; cursor: pointer; }
-.workspace-diff-body { display: grid; gap: .625rem; margin-block-start: .5rem; }
+.workspace-diff > summary { color: var(--ink); font-size: 0.875rem; font-weight: 620; cursor: pointer; }
+.workspace-diff-body { display: grid; gap: 0.625rem; margin-block-start: 0.5rem; }
 .workspace-diff-body dd { overflow-wrap: anywhere; }
-.workspace-diff-list { display: grid; gap: .75rem; margin: 0; padding: 0; list-style: none; }
-.workspace-diff-list li { display: grid; gap: .375rem; min-inline-size: 0; padding-inline-start: .625rem; border-inline-start: 2px solid var(--green); }
-.workspace-diff-list [data-change='removed'] { border-inline-start-color: var(--error); }
-.workspace-diff-list .workspace-text { min-block-size: 2.25rem; }
+.workspace-diff-list { display: grid; gap: 0.625rem; margin: 0; padding: 0; list-style: none; }
+.workspace-diff-list li {
+  display: grid;
+  gap: 0.375rem;
+  min-inline-size: 0;
+  padding: 0.625rem 0.75rem;
+  border: 1px solid color-mix(in oklch, var(--success) 38%, var(--line));
+  border-radius: var(--radius);
+  background: var(--success-soft);
+}
+.workspace-diff-list [data-change='removed'] {
+  border-color: color-mix(in oklch, var(--error) 38%, var(--line));
+  background: var(--error-soft);
+}
+.workspace-diff-list .workspace-text { min-block-size: 2.25rem; background: var(--surface); }

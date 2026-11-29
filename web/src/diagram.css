@@ -1,5 +1,20 @@
-.diagram-panel { margin-block-start: 1.5rem; padding-block-start: 1.25rem; border-block-start: 1px solid var(--line); }
-.diagram-panel > summary { min-block-size: 2.75rem; font-weight: 650; cursor: pointer; }
+/* ==========================================================================
+   Diagram Workspace (Flowchart Canvas & Editable HTML Diagrams)
+   ========================================================================== */
+
+.diagram-panel {
+  padding: 1.25rem 1.375rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+.diagram-panel > summary {
+  min-block-size: 2rem;
+  font-size: 0.9375rem;
+  font-weight: 620;
+  color: var(--ink);
+  cursor: pointer;
+}
 .diagram-panel .workspace-note { overflow-wrap: anywhere; }
 .diagram-panel .workspace-actions > .field { min-inline-size: 0; flex: 1 1 7rem; }
 .diagram-panel .workspace-actions { align-items: end; }
@@ -12,28 +27,32 @@
   overflow: auto;
   border: 1px solid var(--line);
   border-radius: var(--radius);
-  background: var(--background);
+  background: var(--surface-elevated);
 }
 .diagram-canvas { display: block; background: var(--surface); }
-.diagram-panel h5 { margin: 0; font-size: 0.9375rem; font-weight: 650; }
-.diagram-node rect { fill: var(--surface); stroke: var(--control-line); stroke-width: 2; }
-.diagram-node[data-selected='true'] rect { fill: var(--selected); stroke: var(--green); }
+.diagram-panel h5 { margin: 0; font-size: 0.875rem; font-weight: 650; }
+.diagram-node rect { fill: var(--surface); stroke: var(--control-line); stroke-width: 1.75; rx: 6; }
+.diagram-node[data-selected='true'] rect { fill: var(--primary-soft); stroke: var(--primary); }
 .diagram-node[data-editable='true'] rect { cursor: grab; touch-action: none; }
 .diagram-node[data-editable='true']:active { cursor: grabbing; }
 .diagram-node text { fill: var(--ink); font-size: 12px; pointer-events: none; user-select: none; }
-.diagram-arrow { fill: var(--green); }
-.diagram-line { stroke: var(--green); stroke-width: 2; }
-.diagram-edge-list { padding-inline-start: 1.375rem; margin: 0; overflow-wrap: anywhere; }
+.diagram-arrow { fill: var(--primary-text); }
+.diagram-line { stroke: var(--primary-text); stroke-width: 1.75; }
+.diagram-edge-list { padding-inline-start: 1.375rem; margin: 0; overflow-wrap: anywhere; font-size: 0.8125rem; }
 .diagram-edge-list > li { padding-block: 0.25rem; }
-.diagram-panel .diagram-status { color: var(--muted); font-size: 0.875rem; }
-.diagram-panel-body { display: grid; gap: 0.75rem; margin-block-start: 0.5rem; }
-.diagram-panel-body .outline[aria-pressed='true'] { background: var(--selected); border-color: var(--green); }
+.diagram-panel .diagram-status { color: var(--muted); font-size: 0.8125rem; }
+.diagram-panel-body { display: grid; gap: 0.875rem; margin-block-start: 0.75rem; }
+.diagram-panel-body .outline[aria-pressed='true'] {
+  background: var(--primary-soft);
+  border-color: var(--primary-border);
+  color: var(--primary-text);
+}
 .diagram-html-split {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0.75rem;
 }
-.diagram-preview-label { font-size: 0.9375rem; font-weight: 650; }
+.diagram-preview-label { font-size: 0.875rem; font-weight: 620; }
 .diagram-manuscript-link { display: grid; gap: 0.5rem; }
 @media (max-width: 52rem) {
   .diagram-html-split { grid-template-columns: minmax(0, 1fr); }

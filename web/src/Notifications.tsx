@@ -1,6 +1,7 @@
 import { useEffect, useEffectEvent, useId, useRef, useState } from 'react'
 import type { Dispatch, MouseEvent, ReactNode, SetStateAction } from 'react'
 import type { ProjectTarget } from './App'
+import { BellIcon } from './Icons'
 import {
   getPushConfig, listNotifications, markNotificationRead, readReviewLink,
   registerPushSubscription, unregisterPushSubscription,
@@ -313,8 +314,9 @@ export function Notifications({ hrefFor, onOpen, onNavigate, language }: Notific
       trigger.current?.focus()
     }}>
     <summary className="button outline" ref={trigger}>
-      {t(locale, 'notifications.title')}{' '}
-      <span aria-live="polite">
+      <BellIcon size={15} />
+      <span>{t(locale, 'notifications.title')}</span>
+      <span aria-live="polite" className={unreadCount > 0 ? 'badge badge-primary' : undefined}>
         {unreadCountLabel(locale, unreadCount)}
       </span>
     </summary>

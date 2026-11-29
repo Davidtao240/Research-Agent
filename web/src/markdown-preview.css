@@ -1,16 +1,37 @@
+/* ==========================================================================
+   Markdown + KaTeX Preview Surface
+   ========================================================================== */
+
 .markdown-preview { min-inline-size: 0; }
-.markdown-preview > summary { color: var(--green); font-weight: 650; cursor: pointer; }
+.markdown-preview > summary { color: var(--ink); font-size: 0.875rem; font-weight: 620; cursor: pointer; }
 .markdown-preview-body { display: grid; gap: 0.625rem; margin-block-start: 0.5rem; overflow-wrap: anywhere; }
 .markdown-preview-content {
   min-inline-size: 0;
   display: flow-root;
-  padding: 0.75rem 0.875rem;
+  padding: 1rem 1.25rem;
   border: 1px solid var(--line);
   border-radius: var(--radius);
-  background: var(--background);
+  background: var(--surface);
+  font-size: 0.875rem;
+  line-height: 1.68;
 }
-.markdown-preview-content > * + * { margin-block-start: 0.625rem; }
-.markdown-preview-content a { color: var(--green); }
+.markdown-preview-content > * + * { margin-block-start: 0.6875rem; }
+.markdown-preview-content a { color: var(--accent); text-underline-offset: 0.18em; }
 .markdown-preview-content :is(pre, .katex-display) { max-inline-size: 100%; overflow-x: auto; }
-.markdown-preview-content blockquote { margin-inline: 0; padding-inline-start: 0.625rem; border-inline-start: 2px solid var(--line); }
+.markdown-preview-content pre {
+  padding: 0.75rem 0.875rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-elevated);
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+}
+.markdown-preview-content blockquote {
+  margin-inline: 0;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-elevated);
+  color: var(--ink-secondary);
+}
 .markdown-preview-content .katex-error { color: var(--error) !important; }

@@ -1,16 +1,21 @@
+/* ==========================================================================
+   Experiment Comparison Tasks, Remote Compute & Restricted Scripts
+   ========================================================================== */
+
 .task-panel {
   display: grid;
   gap: 0.875rem;
-  margin-block-start: 1.5rem;
-  padding-block-start: 1.25rem;
-  border-block-start: 1px solid var(--line);
+  padding: 1.25rem 1.375rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
 }
 
 .task-panel .create-form { gap: 0.75rem; }
 .task-panel textarea {
   inline-size: 100%;
   min-inline-size: 0;
-  padding: 0.5rem 0.75rem;
+  padding: 0.5625rem 0.75rem;
   resize: vertical;
   border: 1px solid var(--control-line);
   border-radius: var(--radius);
@@ -18,34 +23,67 @@
   background: var(--surface);
 }
 .task-panel textarea[aria-invalid='true'] { border-color: var(--error); }
-.task-panel textarea[readonly] { background: var(--background); }
+.task-panel textarea[readonly] { background: var(--surface-elevated); }
 .task-panel .button:disabled,
 .task-panel .outline[aria-disabled='true'] {
-  background: var(--background);
+  background: var(--bg-subtle);
   color: var(--muted);
-  cursor: default;
+  cursor: not-allowed;
 }
 
-.task-note { color: var(--muted); font-size: 0.875rem; overflow-wrap: anywhere; }
-.task-actions, .task-card-header { display: flex; flex-wrap: wrap; gap: 0.375rem 0.75rem; }
-.task-card-header { justify-content: space-between; align-items: baseline; }
-.task-card-meta { display: flex; flex-wrap: wrap; gap: 0.25rem 0.625rem; }
-.task-list { display: grid; gap: 0.75rem; list-style: none; margin: 0; padding: 0; }
-.task-card { display: grid; gap: 0.5rem; padding: 0.75rem; border-radius: var(--radius); background: var(--background); }
-.task-status strong { color: var(--green); font-size: 0.875rem; }
-.task-instruction { white-space: pre-wrap; overflow-wrap: anywhere; }
+.task-note { color: var(--muted); font-size: 0.8125rem; overflow-wrap: anywhere; }
+.task-actions, .task-card-header { display: flex; flex-wrap: wrap; gap: 0.4375rem 0.625rem; align-items: center; }
+.task-card-header { justify-content: space-between; }
+.task-card-meta { display: flex; flex-wrap: wrap; gap: 0.25rem 0.625rem; font-size: 0.75rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.task-list { display: grid; gap: 0.625rem; list-style: none; margin: 0; padding: 0; }
+.task-card {
+  display: grid;
+  gap: 0.5625rem;
+  padding: 0.875rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-elevated);
+}
+.task-status strong { color: var(--primary-text); font-size: 0.8125rem; }
+.task-instruction { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.875rem; }
 
 .task-input-body, .task-input-list { display: grid; gap: 0.5rem; min-inline-size: 0; }
-.task-input-disclosure > summary { color: var(--green); font-size: 0.9375rem; font-weight: 650; cursor: pointer; }
-.task-input-disclosure[open] > summary { margin-block-end: 0.375rem; }
+.task-input-disclosure {
+  padding: 0.625rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.task-input-disclosure > summary { color: var(--ink); font-size: 0.875rem; font-weight: 620; cursor: pointer; }
+.task-input-disclosure[open] > summary { margin-block-end: 0.5rem; }
 .task-input-list { list-style: none; margin: 0; padding: 0; }
 .task-input-list > li { display: grid; gap: 0.25rem; }
-.task-input-choices { max-block-size: 14rem; overflow: auto; padding: 0.375rem; border: 1px solid var(--line); border-radius: var(--radius); }
+.task-input-choices {
+  max-block-size: 14rem;
+  overflow: auto;
+  padding: 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-elevated);
+}
 .task-input-choices > li + li { padding-block-start: 0.5rem; border-block-start: 1px solid var(--line); }
-.task-input-option { display: flex; align-items: baseline; gap: 0.375rem; min-inline-size: 0; overflow-wrap: anywhere; }
-.task-input-option input { flex: none; accent-color: var(--green); }
-.task-input-option input:disabled { cursor: default; }
+.task-input-option { display: flex; align-items: baseline; gap: 0.375rem; min-inline-size: 0; overflow-wrap: anywhere; font-size: 0.8125rem; }
+.task-input-option input { flex: none; accent-color: var(--primary); }
+.task-input-option input:disabled { cursor: not-allowed; }
 .task-input-body .task-actions { align-items: center; }
-.task-evidence { inline-size: 100%; table-layout: fixed; border-collapse: collapse; font-size: 0.875rem; }
-.task-evidence :is(th, td) { text-align: start; vertical-align: top; padding: 0.375rem; border-block-end: 1px solid var(--line); overflow-wrap: anywhere; }
+.task-evidence {
+  inline-size: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+}
+.task-evidence :is(th, td) {
+  text-align: start;
+  vertical-align: top;
+  padding: 0.4375rem 0.5rem;
+  border-block-end: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.task-evidence th { background: var(--surface-elevated); color: var(--ink-secondary); font-weight: 600; }
 .task-evidence th:first-child { inline-size: 4rem; }

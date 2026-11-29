@@ -1,3 +1,7 @@
+/* ==========================================================================
+   Topbar Notification Center Popover
+   ========================================================================== */
+
 .workbench-masthead {
   display: flex;
   flex-wrap: wrap;
@@ -7,42 +11,71 @@
 }
 
 .notifications { position: relative; }
+.notifications > summary {
+  list-style: none;
+  min-block-size: 2rem;
+  padding: 0.25rem 0.625rem;
+  font-size: 0.8125rem;
+}
 .notifications > summary::-webkit-details-marker { display: none; }
+
 .notification-history {
   position: absolute;
-  z-index: 2;
+  z-index: var(--z-dropdown);
   inset-block-start: calc(100% + 0.5rem);
   inset-inline-end: 0;
   display: grid;
   gap: 0.75rem;
-  inline-size: min(27rem, calc(100vw - 2rem));
-  max-block-size: min(28rem, 55dvh);
+  inline-size: min(26rem, calc(100vw - 1.5rem));
+  max-block-size: min(32rem, 68dvh);
   overflow: auto;
-  padding: 0.875rem;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
+  padding: 1rem;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-md);
   background: var(--surface);
+  box-shadow: var(--shadow-popover);
 }
 
-.notification-desktop { display: grid; justify-items: start; gap: 0.5rem; padding-block-end: 0.75rem; border-block-end: 1px solid var(--line); }
-.notification-push { display: grid; justify-items: start; gap: 0.375rem; inline-size: 100%; padding-block-start: 0.5rem; border-block-start: 1px dashed var(--line); }
-.notification-push-title { margin: 0; font-size: 0.875rem; }
-.notification-list { display: grid; gap: 0.75rem; margin: 0; padding: 0; list-style: none; }
-.notification-list li { display: grid; gap: 0.375rem; min-inline-size: 0; }
-.notification-list li + li { padding-block-start: 0.75rem; border-block-start: 1px solid var(--line); }
-.notification-meta { color: var(--muted); font-size: 0.875rem; overflow-wrap: anywhere; }
+.notification-desktop {
+  display: grid;
+  justify-items: start;
+  gap: 0.5rem;
+  padding-block-end: 0.75rem;
+  border-block-end: 1px solid var(--line);
+  font-size: 0.8125rem;
+}
+.notification-push {
+  display: grid;
+  justify-items: start;
+  gap: 0.375rem;
+  inline-size: 100%;
+  padding-block-start: 0.5rem;
+  border-block-start: 1px dashed var(--line);
+}
+.notification-push-title { margin: 0; font-size: 0.8125rem; font-weight: 620; }
+.notification-list { display: grid; gap: 0.625rem; margin: 0; padding: 0; list-style: none; }
+.notification-list li {
+  display: grid;
+  gap: 0.3125rem;
+  min-inline-size: 0;
+  padding: 0.625rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-elevated);
+}
+.notification-meta { color: var(--muted); font-size: 0.75rem; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .notification-instruction {
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 3;
   overflow: hidden;
   overflow-wrap: anywhere;
+  font-size: 0.8125rem;
 }
-.notification-actions { display: flex; flex-wrap: wrap; gap: 0.375rem 0.75rem; }
-.notification-actions button[aria-disabled='true'] { opacity: 0.62; cursor: wait; }
+.notification-actions { display: flex; flex-wrap: wrap; gap: 0.375rem 0.625rem; margin-block-start: 0.125rem; }
+.notification-actions button[aria-disabled='true'] { opacity: 0.55; cursor: wait; }
 
 @media (max-width: 34rem) {
   .notifications { position: static; }
-  .workbench-masthead { position: relative; }
-  .notification-history { inset-inline: 0; inline-size: auto; }
+  .notification-history { inset-inline: 0.75rem; inline-size: auto; }
 }

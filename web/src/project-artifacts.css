@@ -1,19 +1,25 @@
+/* ==========================================================================
+   Project Artifacts Hub & Unified ZIP Bundler
+   ========================================================================== */
+
 .project-artifacts {
-  margin-block-start: 1.5rem;
-  padding-block-start: 1.25rem;
-  border-block-start: 1px solid var(--line);
+  padding: 1.25rem 1.375rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
 }
 
 .project-artifacts > summary {
-  color: var(--green);
-  font-weight: 650;
+  color: var(--ink);
+  font-size: 0.9375rem;
+  font-weight: 620;
   cursor: pointer;
 }
 
 .project-artifacts-body {
   display: grid;
-  gap: 0.75rem;
-  margin-block-start: 0.75rem;
+  gap: 0.875rem;
+  margin-block-start: 0.875rem;
 }
 
 .project-artifacts-filters,
@@ -23,35 +29,39 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.5rem 0.75rem;
+  gap: 0.5rem 0.625rem;
 }
 
 .project-artifacts-filters { align-items: end; }
 .project-artifacts-filters > .field { flex: 1 1 8rem; min-inline-size: 0; }
 .project-artifacts-filters > .project-artifacts-search { flex-basis: 16rem; }
-.project-artifacts-filters > label { font-size: 0.9375rem; font-weight: 650; }
+.project-artifacts-filters > label { font-size: 0.8125rem; font-weight: 600; }
 .project-artifacts-search-controls > input { flex: 1 1 8rem; }
 
 .project-artifacts-list {
   list-style: none;
   margin: 0;
   padding: 0;
-  border-block-start: 1px solid var(--line);
+  display: grid;
+  gap: 0.5rem;
 }
 
 .project-artifacts-list > li {
   justify-content: space-between;
-  padding-block: 0.625rem;
-  border-block-end: 1px solid var(--line);
+  padding: 0.6875rem 0.875rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-elevated);
 }
 
 .project-artifact-info {
   display: grid;
-  gap: 0.25rem;
+  gap: 0.1875rem;
   min-inline-size: 0;
   overflow-wrap: anywhere;
+  font-size: 0.875rem;
 }
 
-.project-artifacts-meta { color: var(--muted); font-size: 0.875rem; }
+.project-artifacts-meta { color: var(--muted); font-size: 0.75rem; font-variant-numeric: tabular-nums; }
 .project-artifacts-body > .button { justify-self: start; }
-.project-artifacts .button[aria-disabled='true'] { cursor: default; opacity: 0.62; }
+.project-artifacts .button[aria-disabled='true'] { cursor: not-allowed; opacity: 0.55; }
