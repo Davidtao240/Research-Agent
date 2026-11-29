@@ -106,6 +106,9 @@ func run(address, dataDir, webDir string) error {
 		SurveyPython:                os.Getenv("RESEARCH_SURVEY_PYTHON"),
 		SoftwarePDFFont:             os.Getenv("RESEARCH_PDF_FONT"),
 		LatexBin:                    os.Getenv("RESEARCH_LATEX_BIN"),
+		WebPushPublicKey:            os.Getenv("RESEARCH_WEBPUSH_PUBLIC_KEY"),
+		WebPushPrivateKey:           os.Getenv("RESEARCH_WEBPUSH_PRIVATE_KEY"),
+		WebPushSubject:              os.Getenv("RESEARCH_WEBPUSH_SUBJECT"),
 	})
 	if err := store.ResumeQueuedTasks(context.Background(), model); err != nil {
 		return err

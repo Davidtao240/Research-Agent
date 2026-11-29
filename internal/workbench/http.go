@@ -45,6 +45,9 @@ type HandlerConfig struct {
 	SurveyPython                string
 	SoftwarePDFFont             string
 	LatexBin                    string
+	WebPushPublicKey            string
+	WebPushPrivateKey           string
+	WebPushSubject              string
 	literature                  literatureSource
 }
 
@@ -89,6 +92,12 @@ func NewHandler(store *Store, webFS fs.FS, config HandlerConfig) http.Handler {
 	researchTasks{store: store, model: config.Model, editModel: editModel}.register(mux)
 	store.registerTaskQueue(mux)
 	store.registerNotifications(mux)
+	webPush{
+		store:      store,
+		publicKey:  config.WebPushPublicKey,
+		privateKey: config.WebPushPrivateKey,
+		subject:    config.WebPushSubject,
+	}.register(mux)
 	wordPython := strings.TrimSpace(config.WordPython)
 	scriptPython := strings.TrimSpace(config.ScriptPython)
 	softwarePDFFont := strings.TrimSpace(config.SoftwarePDFFont)
@@ -163,6 +172,10 @@ func NewHandler(store *Store, webFS fs.FS, config HandlerConfig) http.Handler {
 			if err != nil || !info.Mode().IsRegular() {
 				http.NotFound(w, r)
 				return
+			}
+			if name == "sw.js" {
+				w.Header().Set("Cache-Control", "no-cache")
+				w.Header().Set("Service-Worker-Allowed", "/")
 			}
 			http.ServeFileFS(w, r, webFS, name)
 		})

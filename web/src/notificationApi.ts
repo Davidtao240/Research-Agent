@@ -67,3 +67,68 @@ export function markNotificationRead(notificationId: string, signal: AbortSignal
     method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ read: true }), signal,
   })
 }
+
+export interface PushConfig {
+  supported: boolean
+  vapidConfigured: boolean
+  publicKey?: string
+  subscriptionCount: number
+}
+
+export interface PushSubscriptionReceipt {
+  subscriptionId: string
+  endpoint: string
+  createdAt: string
+}
+
+export interface PushDeleteReceipt {
+  removed: boolean
+  subscriptionCount: number
+}
+
+const pushConfigEndpoint = '/api/v1/push/config'
+const pushSubscriptionsEndpoint = '/api/v1/push/subscriptions'
+
+function isPushConfig(value: unknown): value is PushConfig {
+  const cfg = value as Partial<PushConfig> | null
+  return !!cfg && typeof cfg.supported === 'boolean' && typeof cfg.vapidConfigured === 'boolean'
+    && (cfg.publicKey === undefined || typeof cfg.publicKey === 'string')
+    && typeof cfg.subscriptionCount === 'number' && Number.isSafeInteger(cfg.subscriptionCount) && cfg.subscriptionCount >= 0
+}
+
+function isPushSubscriptionReceipt(value: unknown): value is PushSubscriptionReceipt {
+  const rec = value as Partial<PushSubscriptionReceipt> | null
+  return !!rec && isId(rec.subscriptionId) && typeof rec.endpoint === 'string' && rec.endpoint.length > 0
+    && typeof rec.createdAt === 'string'
+}
+
+function isPushDeleteReceipt(value: unknown): value is PushDeleteReceipt {
+  const rec = value as Partial<PushDeleteReceipt> | null
+  return !!rec && typeof rec.removed === 'boolean'
+    && typeof rec.subscriptionCount === 'number' && Number.isSafeInteger(rec.subscriptionCount) && rec.subscriptionCount >= 0
+}
+
+export function getPushConfig(signal: AbortSignal) {
+  return request(pushConfigEndpoint, isPushConfig, { cache: 'no-store', signal })
+}
+
+export function registerPushSubscription(
+  input: { endpoint: string; p256dh: string; auth: string },
+  signal?: AbortSignal,
+) {
+  return request(pushSubscriptionsEndpoint, isPushSubscriptionReceipt, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+    signal,
+  })
+}
+
+export function unregisterPushSubscription(endpoint: string, signal?: AbortSignal) {
+  return request(pushSubscriptionsEndpoint, isPushDeleteReceipt, {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ endpoint }),
+    signal,
+  })
+}

@@ -1,8 +1,11 @@
 import { useEffect, useEffectEvent, useId, useRef, useState } from 'react'
 import type { Dispatch, MouseEvent, ReactNode, SetStateAction } from 'react'
 import type { ProjectTarget } from './App'
-import { listNotifications, markNotificationRead, readReviewLink } from './notificationApi'
-import type { NotificationPage, TaskNotification } from './notificationApi'
+import {
+  getPushConfig, listNotifications, markNotificationRead, readReviewLink,
+  registerPushSubscription, unregisterPushSubscription,
+} from './notificationApi'
+import type { NotificationPage, PushConfig, TaskNotification } from './notificationApi'
 import { ProjectDate } from './ProjectDetails'
 import { taskStatusLabels } from './tasks'
 import { t, unreadCountLabel, useLocale } from './i18n'
@@ -44,6 +47,16 @@ function notificationTarget(item: TaskNotification): ProjectTarget {
   return item.workflowRunId ? { workflowRunId: item.workflowRunId } : { taskId: item.taskId }
 }
 
+function urlBase64ToUint8Array(base64Url: string): Uint8Array<ArrayBuffer> {
+  const padding = '='.repeat((4 - (base64Url.length % 4)) % 4)
+  const base64 = (base64Url + padding).replace(/-/g, '+').replace(/_/g, '/')
+  const raw = window.atob(base64)
+  const buffer = new ArrayBuffer(raw.length)
+  const output = new Uint8Array(buffer)
+  for (let i = 0; i < raw.length; i++) output[i] = raw.charCodeAt(i)
+  return output
+}
+
 export function Notifications({ hrefFor, onOpen, onNavigate, language }: NotificationLinks & {
   onNavigate: (projectId: string, target: ProjectTarget) => void
   language?: WorkbenchLanguage
@@ -65,6 +78,108 @@ export function Notifications({ hrefFor, onOpen, onNavigate, language }: Notific
   const [desktopEnabled, setDesktopEnabled] = useState(false)
   const [askingPermission, setAskingPermission] = useState(false)
   const [desktopError, setDesktopError] = useState('')
+  const swSupported = window.isSecureContext && 'serviceWorker' in navigator
+  const pushManagerSupported = swSupported && 'PushManager' in window
+  const [pushConfig, setPushConfig] = useState<PushConfig>()
+  const [swRegistered, setSwRegistered] = useState(false)
+  const [pushEndpoint, setPushEndpoint] = useState('')
+  const [pushBusy, setPushBusy] = useState(false)
+  const [pushError, setPushError] = useState('')
+
+  useEffect(() => {
+    if (!open) return
+    const controller = new AbortController()
+    const signal = requestSignal(controller)
+    void getPushConfig(signal).then((cfg) => {
+      if (!controller.signal.aborted) setPushConfig(cfg)
+    }).catch(() => {
+      // Keep graceful degradation if push config lookup fails transiently.
+    })
+    if (swSupported) {
+      void navigator.serviceWorker.getRegistration('/').then(async (reg) => {
+        if (controller.signal.aborted) return
+        setSwRegistered(!!reg)
+        if (reg && 'pushManager' in reg) {
+          try {
+            const sub = await reg.pushManager.getSubscription()
+            if (!controller.signal.aborted) setPushEndpoint(sub?.endpoint ?? '')
+          } catch {
+            // Ignore transient PushManager inspection failures.
+          }
+        }
+      }).catch(() => {
+        if (!controller.signal.aborted) setSwRegistered(false)
+      })
+    }
+    return () => controller.abort()
+  }, [open, swSupported])
+
+  async function ensureServiceWorkerRegistration() {
+    const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' })
+    setSwRegistered(true)
+    return reg
+  }
+
+  async function handleRegisterServiceWorker() {
+    if (!swSupported || pushBusy) return
+    setPushError('')
+    setPushBusy(true)
+    try {
+      await ensureServiceWorkerRegistration()
+    } catch {
+      setPushError('注册后台服务（/sw.js）失败，可继续使用站内通知。')
+    } finally {
+      setPushBusy(false)
+    }
+  }
+
+  async function handleToggleBackgroundPush() {
+    if (!swSupported || pushBusy) return
+    setPushError('')
+    setPushBusy(true)
+    try {
+      if (pushEndpoint) {
+        const reg = await navigator.serviceWorker.getRegistration('/')
+        const existing = reg && 'pushManager' in reg ? await reg.pushManager.getSubscription() : null
+        if (existing) await existing.unsubscribe()
+        const receipt = await unregisterPushSubscription(pushEndpoint)
+        setPushEndpoint('')
+        setPushConfig((current) => current ? { ...current, subscriptionCount: receipt.subscriptionCount } : current)
+        return
+      }
+      const reg = await ensureServiceWorkerRegistration()
+      if (!pushManagerSupported || !pushConfig?.vapidConfigured || !pushConfig.publicKey) {
+        return
+      }
+      const perm = Notification.permission === 'default' ? await Notification.requestPermission() : Notification.permission
+      setPermission(perm)
+      if (perm !== 'granted') {
+        return
+      }
+      const readyReg = await navigator.serviceWorker.ready
+      const activeReg = readyReg ?? reg
+      let sub = await activeReg.pushManager.getSubscription()
+      if (!sub) {
+        sub = await activeReg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(pushConfig.publicKey),
+        })
+      }
+      const serialized = sub.toJSON()
+      const p256dh = serialized.keys?.p256dh ?? ''
+      const auth = serialized.keys?.auth ?? ''
+      if (!sub.endpoint || !p256dh || !auth) {
+        throw new Error('浏览器未返回完整的推送订阅密钥。')
+      }
+      await registerPushSubscription({ endpoint: sub.endpoint, p256dh, auth })
+      setPushEndpoint(sub.endpoint)
+      setPushConfig((current) => current ? { ...current, subscriptionCount: current.subscriptionCount + 1 } : current)
+    } catch (cause) {
+      setPushError(cause instanceof Error && cause.message ? cause.message : '后台推送订阅操作失败，可继续使用站内通知。')
+    } finally {
+      setPushBusy(false)
+    }
+  }
 
   const showDesktopNotice = useEffectEvent((page: NotificationPage) => {
     if (!desktopEnabled) return
@@ -218,6 +333,36 @@ export function Notifications({ hrefFor, onOpen, onNavigate, language }: Notific
           {desktopEnabled ? t(locale, 'notifications.disableDesktop') : permission === 'denied' ? t(locale, 'notifications.checkPermission') : t(locale, 'notifications.enableDesktop')}
         </button>}
         {desktopError && <p className="form-error" role="alert">{desktopError}</p>}
+        <div className="notification-push" data-push-controls>
+          <p className="notification-push-title"><strong>{t(locale, 'notifications.pushHeading')}</strong></p>
+          <p className="notification-meta" role="status" data-push-status>
+            {!swSupported
+              ? t(locale, 'notifications.pushUnsupported')
+              : permission === 'denied'
+                ? t(locale, 'notifications.pushDenied')
+                : pushConfig && !pushConfig.vapidConfigured
+                  ? `${swRegistered ? t(locale, 'notifications.pushSwReady') : t(locale, 'notifications.pushSwIdle')} ${t(locale, 'notifications.pushNoVapid')}`
+                  : pushEndpoint
+                    ? `${t(locale, 'notifications.pushSwReady')} ${t(locale, 'notifications.pushSubscribed')}`
+                    : `${swRegistered ? t(locale, 'notifications.pushSwReady') : t(locale, 'notifications.pushSwIdle')} ${t(locale, 'notifications.pushUnsubscribed')}`}
+            {pushConfig ? `（已登记 ${pushConfig.subscriptionCount} 个订阅）` : ''}
+          </p>
+          {swSupported && permission !== 'denied' && (
+            pushConfig?.vapidConfigured && pushManagerSupported ? (
+              <button className="button outline" type="button" data-push-toggle disabled={pushBusy}
+                onClick={() => void handleToggleBackgroundPush()}>
+                {pushBusy ? t(locale, 'notifications.pushWorking')
+                  : pushEndpoint ? t(locale, 'notifications.pushDisable') : t(locale, 'notifications.pushEnable')}
+              </button>
+            ) : !swRegistered ? (
+              <button className="button outline" type="button" data-push-register-sw disabled={pushBusy}
+                onClick={() => void handleRegisterServiceWorker()}>
+                {pushBusy ? t(locale, 'notifications.pushWorking') : t(locale, 'notifications.pushRegisterSw')}
+              </button>
+            ) : null
+          )}
+          {pushError && <p className="form-error" role="alert">{pushError}</p>}
+        </div>
       </div>
     } />}
   </details>

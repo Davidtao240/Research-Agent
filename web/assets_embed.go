@@ -4,7 +4,7 @@ package webassets
 
 import "embed"
 
-//go:embed dist/index.html dist/assets dist/pdf-resources
+//go:embed dist/index.html dist/sw.js dist/assets dist/pdf-resources
 var bundled embed.FS
 
 func init() {
