@@ -615,6 +615,13 @@ function SEMView({ columns, result, busy, onCalculate }: {
         纳入 {result.included} 份，缺失 {result.missing} 份，非数值 {result.nonNumeric} 份。
       </p>
       {result.result ? <>
+        {result.result.fitIndices && <dl className="survey-counts" aria-label="SEM 协方差拟合优度指标" data-survey-sem-fit>
+          <div><dt>χ² / df</dt><dd>{fmtNum(result.result.fitIndices.chiSquare / result.result.fitIndices.df)}（χ²={fmtNum(result.result.fitIndices.chiSquare)}，df={result.result.fitIndices.df}）</dd></div>
+          <div><dt>CFI</dt><dd>{fmtNum(result.result.fitIndices.cfi)}</dd></div>
+          <div><dt>TLI</dt><dd>{fmtNum(result.result.fitIndices.tli)}</dd></div>
+          <div><dt>RMSEA</dt><dd>{fmtNum(result.result.fitIndices.rmsea)}</dd></div>
+          <div><dt>SRMR</dt><dd>{fmtNum(result.result.fitIndices.srmr)}</dd></div>
+        </dl>}
         <div className="survey-cross-tab-table" role="region" aria-label="SEM 结构路径系数表" tabIndex={0}>
           <table>
             <thead><tr>

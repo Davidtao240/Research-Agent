@@ -2,6 +2,7 @@ package survey
 
 import (
 	"errors"
+	"math"
 	"strings"
 )
 
@@ -47,6 +48,17 @@ type SEMEndogenousResult struct {
 	AdjustedRSquared *float64 `json:"adjustedRSquared,omitempty"`
 }
 
+// SEMFitIndices holds covariance-based goodness-of-fit indices comparing the
+// observed indicator correlation matrix S with the model-implied matrix Sigma-hat.
+type SEMFitIndices struct {
+	ChiSquare float64 `json:"chiSquare"`
+	DF        int     `json:"df"`
+	CFI       float64 `json:"cfi"`
+	TLI       float64 `json:"tli"`
+	RMSEA     float64 `json:"rmsea"`
+	SRMR      float64 `json:"srmr"`
+}
+
 // SEMResult holds measurement model validity and structural path regression results.
 type SEMResult struct {
 	Constructs        []CFAConstructResult  `json:"constructs"`
@@ -54,6 +66,7 @@ type SEMResult struct {
 	Endogenous        []SEMEndogenousResult `json:"endogenous"`
 	CorrelationMatrix [][]float64           `json:"correlationMatrix"`
 	DiscriminantValid bool                  `json:"discriminantValid"`
+	FitIndices        *SEMFitIndices        `json:"fitIndices,omitempty"`
 }
 
 // SEM reports latent path analysis over complete numeric valid rows.
@@ -204,6 +217,7 @@ func (a *semAccumulator) finish() *SEM {
 
 	pathResults := make([]SEMPathResult, len(a.edges))
 	endogenousResults := make([]SEMEndogenousResult, 0, len(targetOrder))
+	r2ByTarget := make(map[int]float64, len(targetOrder))
 
 	for _, toIdx := range targetOrder {
 		predIdxs := predsByTarget[toIdx]
@@ -241,6 +255,9 @@ func (a *semAccumulator) finish() *SEM {
 				TStat:    coef.TStat,
 			}
 		}
+		if fit.RSquared != nil {
+			r2ByTarget[toIdx] = *fit.RSquared
+		}
 		endogenousResults = append(endogenousResults, SEMEndogenousResult{
 			Construct:        a.Constructs[toIdx].Name,
 			Predictors:       predNames,
@@ -250,12 +267,259 @@ func (a *semAccumulator) finish() *SEM {
 		})
 	}
 
+	fitIndices := computeSEMFitIndices(a.rows, a.constructSlices, measurement, a.edges, pathResults, r2ByTarget)
+
 	result.Result = &SEMResult{
 		Constructs:        measurement.Constructs,
 		Paths:             pathResults,
 		Endogenous:        endogenousResults,
 		CorrelationMatrix: measurement.CorrelationMatrix,
 		DiscriminantValid: measurement.DiscriminantValid,
+		FitIndices:        fitIndices,
 	}
 	return result
+}
+
+func computeSEMFitIndices(
+	rows [][]float64,
+	constructSlices [][2]int,
+	measurement *CFAResult,
+	edges []semEdge,
+	pathResults []SEMPathResult,
+	r2ByTarget map[int]float64,
+) *SEMFitIndices {
+	n := len(rows)
+	k := len(constructSlices)
+	if n <= 2 || k < minCFAConstructs || len(rows[0]) < 4 {
+		return nil
+	}
+	p := len(rows[0])
+
+	obsCorr, _, _, ok := pearsonCorrelationMatrix(rows, p)
+	if !ok {
+		return nil
+	}
+
+	// Build loading matrix Lambda (p x k).
+	lambda := make([][]float64, p)
+	for i := range p {
+		lambda[i] = make([]float64, k)
+	}
+	for cIdx, slice := range constructSlices {
+		start, end := slice[0], slice[1]
+		for j := 0; j < end-start; j++ {
+			lambda[start+j][cIdx] = measurement.Constructs[cIdx].Items[j].Loading
+		}
+	}
+
+	// Build (I - B) where B[to][from] = beta, and invert it.
+	iMinusB := make([][]float64, k)
+	for i := range k {
+		iMinusB[i] = make([]float64, k)
+		iMinusB[i][i] = 1.0
+	}
+	hasIncoming := make([]bool, k)
+	for eIdx, e := range edges {
+		iMinusB[e.toIdx][e.fromIdx] -= pathResults[eIdx].Beta
+		hasIncoming[e.toIdx] = true
+	}
+	invIMinusB, ok := invertSquareMatrix(iMinusB)
+	if !ok {
+		return nil
+	}
+
+	// Build latent disturbance covariance matrix Psi (k x k).
+	// Exogenous constructs carry their observed standardized correlation block;
+	// endogenous constructs carry diagonal disturbance variance max(eps, 1 - R^2).
+	const minDiagVar = 1e-4
+	psi := make([][]float64, k)
+	for i := range k {
+		psi[i] = make([]float64, k)
+	}
+	exogCount := 0
+	for i := range k {
+		if !hasIncoming[i] {
+			exogCount++
+			for j := range k {
+				if !hasIncoming[j] {
+					psi[i][j] = measurement.CorrelationMatrix[i][j]
+				}
+			}
+		} else {
+			r2 := max(0.0, min(1.0, r2ByTarget[i]))
+			psi[i][i] = max(minDiagVar, 1.0-r2)
+		}
+	}
+
+	// Model-implied latent covariance: Phi_hat = (I - B)^{-1} Psi (I - B)^{-T}.
+	phiHat := matMulTransposeRight(matMul(invIMinusB, psi), invIMinusB)
+	// Model-implied indicator covariance: Sigma_hat = Lambda Phi_hat Lambda^T + Theta.
+	sigmaHat := matMulTransposeRight(matMul(lambda, phiHat), lambda)
+	for i := range p {
+		theta := max(minDiagVar, 1.0-sigmaHat[i][i])
+		sigmaHat[i][i] += theta
+	}
+	for i := range p {
+		for j := i + 1; j < p; j++ {
+			avg := 0.5 * (sigmaHat[i][j] + sigmaHat[j][i])
+			sigmaHat[i][j] = avg
+			sigmaHat[j][i] = avg
+		}
+	}
+
+	// Free parameters q = 2p (loadings/variances + error variances) + |paths| + exog*(exog-1)/2.
+	moments := p * (p + 1) / 2
+	freeParams := 2*p + len(edges) + exogCount*(exogCount-1)/2
+	df := moments - freeParams
+	if df <= 0 {
+		return nil
+	}
+
+	_, logDetS, okS := choleskyInvertAndLogDet(obsCorr)
+	sigmaInv, logDetSigma, okSigma := choleskyInvertAndLogDet(sigmaHat)
+	if !okS || !okSigma {
+		return nil
+	}
+
+	var trace float64
+	for i := range p {
+		for j := range p {
+			trace += obsCorr[i][j] * sigmaInv[j][i]
+		}
+	}
+	fML := logDetSigma + trace - logDetS - float64(p)
+	chiSquare := max(0.0, float64(n-1)*fML)
+
+	// Independence (null) baseline model: Sigma_0 = I_p.
+	chiNull := max(0.0, -float64(n-1)*logDetS)
+	dfNull := p * (p - 1) / 2
+	if dfNull <= 0 {
+		return nil
+	}
+
+	dModel := max(0.0, chiSquare-float64(df))
+	dNull := max(0.0, chiNull-float64(dfNull))
+	cfi := 1.0
+	if dNull > 0 {
+		cfi = max(0.0, min(1.0, 1.0-dModel/dNull))
+	}
+
+	rNull := chiNull / float64(dfNull)
+	rModel := chiSquare / float64(df)
+	tli := 1.0
+	if rNull > 1.0 {
+		tli = (rNull - rModel) / (rNull - 1.0)
+	}
+
+	rmsea := math.Sqrt(max(0.0, (chiSquare-float64(df))/(float64(df)*float64(n-1))))
+
+	var sumSq float64
+	for i := range p {
+		for j := i; j < p; j++ {
+			d := obsCorr[i][j] - sigmaHat[i][j]
+			sumSq += d * d
+		}
+	}
+	srmr := math.Sqrt(2.0 * sumSq / float64(p*(p+1)))
+
+	for _, v := range []float64{chiSquare, cfi, tli, rmsea, srmr} {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return nil
+		}
+	}
+
+	return &SEMFitIndices{
+		ChiSquare: chiSquare,
+		DF:        df,
+		CFI:       cfi,
+		TLI:       tli,
+		RMSEA:     rmsea,
+		SRMR:      srmr,
+	}
+}
+
+func matMul(a, b [][]float64) [][]float64 {
+	rows := len(a)
+	inner := len(b)
+	cols := len(b[0])
+	out := make([][]float64, rows)
+	for i := range rows {
+		out[i] = make([]float64, cols)
+		for k := range inner {
+			aik := a[i][k]
+			if aik == 0 {
+				continue
+			}
+			for j := range cols {
+				out[i][j] += aik * b[k][j]
+			}
+		}
+	}
+	return out
+}
+
+func matMulTransposeRight(a, b [][]float64) [][]float64 {
+	rows := len(a)
+	cols := len(b)
+	inner := len(a[0])
+	out := make([][]float64, rows)
+	for i := range rows {
+		out[i] = make([]float64, cols)
+		for j := range cols {
+			var sum float64
+			for k := range inner {
+				sum += a[i][k] * b[j][k]
+			}
+			out[i][j] = sum
+		}
+	}
+	return out
+}
+
+func invertSquareMatrix(m [][]float64) ([][]float64, bool) {
+	n := len(m)
+	aug := make([][]float64, n)
+	for i := range n {
+		aug[i] = make([]float64, 2*n)
+		copy(aug[i][:n], m[i])
+		aug[i][n+i] = 1.0
+	}
+	for col := range n {
+		pivot := col
+		maxVal := math.Abs(aug[col][col])
+		for row := col + 1; row < n; row++ {
+			if abs := math.Abs(aug[row][col]); abs > maxVal {
+				maxVal = abs
+				pivot = row
+			}
+		}
+		if maxVal <= 1e-12 || math.IsNaN(maxVal) || math.IsInf(maxVal, 0) {
+			return nil, false
+		}
+		if pivot != col {
+			aug[col], aug[pivot] = aug[pivot], aug[col]
+		}
+		div := aug[col][col]
+		for j := range 2 * n {
+			aug[col][j] /= div
+		}
+		for row := range n {
+			if row == col {
+				continue
+			}
+			factor := aug[row][col]
+			if factor == 0 {
+				continue
+			}
+			for j := range 2 * n {
+				aug[row][j] -= factor * aug[col][j]
+			}
+		}
+	}
+	inv := make([][]float64, n)
+	for i := range n {
+		inv[i] = make([]float64, n)
+		copy(inv[i], aug[i][n:])
+	}
+	return inv, true
 }

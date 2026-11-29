@@ -282,12 +282,22 @@ export interface SurveySEMEndogenousResult {
   adjustedRSquared?: number
 }
 
+export interface SurveySEMFitIndices {
+  chiSquare: number
+  df: number
+  cfi: number
+  tli: number
+  rmsea: number
+  srmr: number
+}
+
 export interface SurveySEMResult {
   constructs: SurveyCFAConstructResult[]
   paths: SurveySEMPathResult[]
   endogenous: SurveySEMEndogenousResult[]
   correlationMatrix: number[][]
   discriminantValid: boolean
+  fitIndices?: SurveySEMFitIndices
 }
 
 export interface SurveySEM extends SurveySEMOptions {
@@ -887,6 +897,15 @@ function isCFA(value: unknown, valid: number): value is SurveyCFA {
   return !!res && Array.isArray(res.constructs) && Array.isArray(res.correlationMatrix) && typeof res.discriminantValid === 'boolean'
 }
 
+function isSEMFitIndices(value: unknown): value is SurveySEMFitIndices {
+  const f = value as Partial<SurveySEMFitIndices> | null
+  return !!f && isFiniteNumber(f.chiSquare) && f.chiSquare >= 0
+    && isCount(f.df) && f.df > 0
+    && isFiniteNumber(f.cfi) && isFiniteNumber(f.tli)
+    && isFiniteNumber(f.rmsea) && f.rmsea >= 0
+    && isFiniteNumber(f.srmr) && f.srmr >= 0
+}
+
 function isSEM(value: unknown, valid: number): value is SurveySEM {
   if (!isSEMOptions(value)) return false
   const r = value as Partial<SurveySEM>
@@ -895,6 +914,7 @@ function isSEM(value: unknown, valid: number): value is SurveySEM {
   const res = r.result
   return !!res && Array.isArray(res.constructs) && Array.isArray(res.paths) && Array.isArray(res.endogenous)
     && Array.isArray(res.correlationMatrix) && typeof res.discriminantValid === 'boolean'
+    && (res.fitIndices === undefined || isSEMFitIndices(res.fitIndices))
 }
 
 function isConfidenceLevel(value: unknown): value is SampleSizeConfidenceLevel {

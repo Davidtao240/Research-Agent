@@ -9,41 +9,43 @@ import (
 	"research-agent/internal/survey"
 )
 
-func (s *Store) handleMapSurveySettings(w http.ResponseWriter, r *http.Request) {
-	var input struct {
-		RequestID        string             `json:"requestId"`
-		TargetAnalysisID string             `json:"targetAnalysisId"`
-		Fields           []survey.FieldPair `json:"fields"`
+func (s *Store) handleMapSurveySettings(surveyPython string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var input struct {
+			RequestID        string             `json:"requestId"`
+			TargetAnalysisID string             `json:"targetAnalysisId"`
+			Fields           []survey.FieldPair `json:"fields"`
+		}
+		if !readJSON(w, r, &input, 512<<10) {
+			return
+		}
+		sourceID := r.PathValue("analysisId")
+		if !validRequestID(sourceID) || !validRequestID(input.RequestID) || !validRequestID(input.TargetAnalysisID) || input.Fields == nil {
+			writeError(w, http.StatusBadRequest, "INVALID_INPUT", "请提供请求编号、来源报告、目标报告和字段对应关系。")
+			return
+		}
+		ctx, projectID := r.Context(), r.PathValue("id")
+		source, err := s.getSurveyRun(ctx, projectID, sourceID)
+		if err != nil {
+			writeSurveyError(w, "read source survey", err)
+			return
+		}
+		target, err := s.getSurveyRun(ctx, projectID, input.TargetAnalysisID)
+		if err != nil {
+			writeSurveyError(w, "read target survey", err)
+			return
+		}
+		if source.MaterialID == target.MaterialID || source.MaterialSHA256 == target.MaterialSHA256 {
+			writeError(w, http.StatusUnprocessableEntity, "SURVEY_INVALID", "请选择另一份资料版本作为目标。")
+			return
+		}
+		options, err := mapStoredSurveySettings(source, target, input.Fields)
+		if err != nil {
+			writeSurveyError(w, "map survey settings", err)
+			return
+		}
+		s.respondToSurveyCreation(w, r, input.RequestID, target.MaterialID, options, surveyPython)
 	}
-	if !readJSON(w, r, &input, 512<<10) {
-		return
-	}
-	sourceID := r.PathValue("analysisId")
-	if !validRequestID(sourceID) || !validRequestID(input.RequestID) || !validRequestID(input.TargetAnalysisID) || input.Fields == nil {
-		writeError(w, http.StatusBadRequest, "INVALID_INPUT", "请提供请求编号、来源报告、目标报告和字段对应关系。")
-		return
-	}
-	ctx, projectID := r.Context(), r.PathValue("id")
-	source, err := s.getSurveyRun(ctx, projectID, sourceID)
-	if err != nil {
-		writeSurveyError(w, "read source survey", err)
-		return
-	}
-	target, err := s.getSurveyRun(ctx, projectID, input.TargetAnalysisID)
-	if err != nil {
-		writeSurveyError(w, "read target survey", err)
-		return
-	}
-	if source.MaterialID == target.MaterialID || source.MaterialSHA256 == target.MaterialSHA256 {
-		writeError(w, http.StatusUnprocessableEntity, "SURVEY_INVALID", "请选择另一份资料版本作为目标。")
-		return
-	}
-	options, err := mapStoredSurveySettings(source, target, input.Fields)
-	if err != nil {
-		writeSurveyError(w, "map survey settings", err)
-		return
-	}
-	s.respondToSurveyCreation(w, r, input.RequestID, target.MaterialID, options)
 }
 
 func mapStoredSurveySettings(source, target surveyRun, fields []survey.FieldPair) (survey.Options, error) {

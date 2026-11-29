@@ -189,6 +189,63 @@ func TestSEMPathModelMatchNumPyAndValidation(t *testing.T) {
 		t.Fatalf("unexpected endogenous included counts: %+v", res.Endogenous)
 	}
 
+	// Covariance-based SEM goodness-of-fit indices (p=9, moments=45, freeParams=2*9+3+0=21, df=24)
+	if res.FitIndices == nil {
+		t.Fatalf("expected non-nil SEM fitIndices")
+	}
+	fi := res.FitIndices
+	if fi.DF != 24 {
+		t.Fatalf("SEM fitIndices.DF: got %d, want 24", fi.DF)
+	}
+	if fi.ChiSquare < 0 || math.IsNaN(fi.ChiSquare) || math.IsInf(fi.ChiSquare, 0) {
+		t.Fatalf("invalid SEM chiSquare: %v", fi.ChiSquare)
+	}
+	if fi.CFI < 0 || fi.CFI > 1 || math.IsNaN(fi.CFI) {
+		t.Fatalf("SEM CFI out of [0,1]: %v", fi.CFI)
+	}
+	if math.IsNaN(fi.TLI) || math.IsInf(fi.TLI, 0) {
+		t.Fatalf("invalid SEM TLI: %v", fi.TLI)
+	}
+	if fi.RMSEA < 0 || math.IsNaN(fi.RMSEA) || math.IsInf(fi.RMSEA, 0) {
+		t.Fatalf("invalid SEM RMSEA: %v", fi.RMSEA)
+	}
+	if fi.SRMR < 0 || fi.SRMR > 1 || math.IsNaN(fi.SRMR) {
+		t.Fatalf("invalid SEM SRMR: %v", fi.SRMR)
+	}
+	// Independently verify RMSEA formula from chiSquare, df, and n=15.
+	wantRMSEA := math.Sqrt(math.Max(0, (fi.ChiSquare-float64(fi.DF))/(float64(fi.DF)*14.0)))
+	assertWeightedNear(t, "SEM RMSEA identity", fi.RMSEA, wantRMSEA, 1e-12)
+	// Well-fitting 3-factor dataset should have low SRMR and high CFI.
+	if fi.SRMR >= 0.10 {
+		t.Fatalf("expected low SRMR for clean 3-factor dataset, got %.6f", fi.SRMR)
+	}
+	if fi.CFI < 0.70 {
+		t.Fatalf("expected reasonable CFI for clean 3-factor dataset, got %.6f", fi.CFI)
+	}
+	t.Logf("SEM fitIndices: chi2=%.6f df=%d cfi=%.6f tli=%.6f rmsea=%.6f srmr=%.6f",
+		fi.ChiSquare, fi.DF, fi.CFI, fi.TLI, fi.RMSEA, fi.SRMR)
+
+	// Two-exogenous model (X->Y, M->Y) includes 1 free exogenous covariance: freeParams=2*9+2+1=21, df=24.
+	twoExogReport, err := Analyze(strings.NewReader(weightedSEMTestCSV), Options{
+		SEM: &SEMOptions{
+			Constructs: semOpts.Constructs,
+			Paths: []SEMPathOptions{
+				{From: "服务感知", To: "复购意愿"},
+				{From: "品牌信任", To: "复购意愿"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("two-exogenous SEM Analyze failed: %v", err)
+	}
+	if twoExogReport.SEM == nil || twoExogReport.SEM.Result == nil || twoExogReport.SEM.Result.FitIndices == nil {
+		t.Fatalf("expected fitIndices for two-exogenous SEM model")
+	}
+	fi2 := twoExogReport.SEM.Result.FitIndices
+	if fi2.DF != 24 || fi2.SRMR >= 0.10 || fi2.CFI < 0 || fi2.CFI > 1 {
+		t.Fatalf("unexpected two-exogenous SEM fitIndices: %+v", fi2)
+	}
+
 	// Reject cycles, self-loops, duplicate paths, and unknown constructs
 	badCases := []struct {
 		name  string

@@ -42,6 +42,7 @@ type HandlerConfig struct {
 	ImageModelQuality           string
 	WordPython                  string
 	ScriptPython                string
+	SurveyPython                string
 	SoftwarePDFFont             string
 	LatexBin                    string
 	literature                  literatureSource
@@ -111,7 +112,7 @@ func NewHandler(store *Store, webFS fs.FS, config HandlerConfig) http.Handler {
 	store.registerWord(mux, wordPython)
 	store.registerLatex(mux, latexBin)
 	store.registerPaperCheck(mux)
-	store.registerSurveys(mux)
+	store.registerSurveys(mux, resolveSurveyPython(config))
 	store.registerQuestionnaires(mux)
 	store.registerEngineeringPreview(mux)
 	manuscriptReviews{store: store, model: config.Model, editModel: editModel, reviewModel: reviewModel}.register(mux)

@@ -656,7 +656,11 @@ function SurveyStartControls({ projectId, materialId, workbook, plans, selectedP
 
 const materialIdOf = (item: { materialId: string }) => item.materialId
 const analysisIdOf = (item: { analysisId: string }) => item.analysisId
-const isWorkbook = (name: string) => name.toLowerCase().endsWith('.xlsx')
+const isWorkbook = (name: string) => {
+  const lower = name.toLowerCase()
+  return lower.endsWith('.xlsx') || lower.endsWith('.xls')
+}
+const isLegacySav = (name: string) => name.toLowerCase().endsWith('.sav')
 
 export function SurveyPanel({ projectId }: { projectId: string }) {
   return <ProjectSurveys key={projectId} projectId={projectId} />
@@ -669,7 +673,7 @@ function ProjectSurveys({ projectId }: { projectId: string }) {
   const loadReports = useCallback((signal: AbortSignal, cursor?: string) => listSurveys(projectId, signal, cursor), [projectId])
   const materials = useSurveyList(loadMaterials, materialIdOf)
   const reports = useSurveyList(loadReports, analysisIdOf)
-  const surveyFiles = materials.items.filter(({ name }) => name.toLowerCase().endsWith('.csv') || isWorkbook(name))
+  const surveyFiles = materials.items.filter(({ name }) => name.toLowerCase().endsWith('.csv') || isWorkbook(name) || isLegacySav(name))
   const [materialId, setMaterialId] = useState('')
   const [planState, setPlanState] = useState<{ latestVersion: number; items: SurveyAnalysisPlan[]; loading: boolean; error: string }>({
     latestVersion: 0, items: [], loading: true, error: '',
@@ -775,7 +779,7 @@ function ProjectSurveys({ projectId }: { projectId: string }) {
     <h4 id={id}>{t(locale, 'panel.survey')}</h4>
     <div className="field">
       <label htmlFor={`${id}-csv`}>
-        {surveyFiles.some(({ name }) => isWorkbook(name)) ? '已上传的问卷 CSV 或 XLSX' : '已上传的问卷 CSV'}
+        {surveyFiles.some(({ name }) => isWorkbook(name) || isLegacySav(name)) ? '已上传的问卷 CSV / XLSX / XLS / SAV' : '已上传的问卷 CSV'}
       </label>
       <select id={`${id}-csv`} value={currentMaterialId} disabled={!!busy || !surveyFiles.length}
         onChange={(event) => setMaterialId(event.currentTarget.value)}>
@@ -794,7 +798,7 @@ function ProjectSurveys({ projectId }: { projectId: string }) {
       onAnalyze={(options) => analyze(currentMaterialId, options)} onRefreshMaterials={materials.refresh} />
     <ListControls list={materials} label="文件" />
     {!materials.loading && !materials.error && !surveyFiles.length && <p className="survey-note">
-      此页未找到 CSV 或 XLSX。上传后可刷新文件列表，有更多文件时可继续加载。
+      此页未找到 CSV、XLSX、XLS 或 SAV。上传后可刷新文件列表，有更多文件时可继续加载。
     </p>}
     <details className="survey-details">
       <summary>已保存的报告</summary>

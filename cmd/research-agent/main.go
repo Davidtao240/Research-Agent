@@ -103,6 +103,7 @@ func run(address, dataDir, webDir string) error {
 		ImageModelQuality:           os.Getenv("RESEARCH_IMAGE_MODEL_QUALITY"),
 		WordPython:                  os.Getenv("RESEARCH_WORD_PYTHON"),
 		ScriptPython:                os.Getenv("RESEARCH_SCRIPT_PYTHON"),
+		SurveyPython:                os.Getenv("RESEARCH_SURVEY_PYTHON"),
 		SoftwarePDFFont:             os.Getenv("RESEARCH_PDF_FONT"),
 		LatexBin:                    os.Getenv("RESEARCH_LATEX_BIN"),
 	})

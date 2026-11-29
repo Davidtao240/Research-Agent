@@ -123,6 +123,10 @@ func (s *Store) replaySurveyRun(ctx context.Context, projectID, requestID, mater
 }
 
 func (s *Store) createSurveyRun(ctx context.Context, projectID, requestID, materialID string, options survey.Options) (surveyRun, bool, error) {
+	return s.createSurveyRunWithPython(ctx, projectID, requestID, materialID, options, "")
+}
+
+func (s *Store) createSurveyRunWithPython(ctx context.Context, projectID, requestID, materialID string, options survey.Options, surveyPython string) (surveyRun, bool, error) {
 	optionsJSON, err := json.Marshal(options)
 	if err != nil {
 		return surveyRun{}, false, err
@@ -143,7 +147,7 @@ func (s *Store) createSurveyRun(ctx context.Context, projectID, requestID, mater
 		}
 		planSource = planSourceFromRecord(plan)
 	}
-	report, err := s.analyzeSurveyMaterial(material, options)
+	report, err := s.analyzeSurveyMaterialWithPython(ctx, material, options, surveyPython)
 	if err != nil {
 		return surveyRun{}, false, err
 	}
@@ -201,7 +205,22 @@ func (s *Store) surveyWorkbookSheets(material Material) ([]string, error) {
 	return sheets, asSurveyAnalysisError(err)
 }
 
+func (s *Store) surveyWorkbookSheetsWithPython(ctx context.Context, material Material, surveyPython string) ([]string, error) {
+	switch strings.ToLower(filepath.Ext(material.Name)) {
+	case ".xlsx":
+		return s.surveyWorkbookSheets(material)
+	case ".xls":
+		return s.listLegacySurveySheets(ctx, material, surveyPython)
+	default:
+		return nil, errSurveyFormat
+	}
+}
+
 func (s *Store) analyzeSurveyMaterial(material Material, options survey.Options) (survey.Report, error) {
+	return s.analyzeSurveyMaterialWithPython(context.Background(), material, options, "")
+}
+
+func (s *Store) analyzeSurveyMaterialWithPython(ctx context.Context, material Material, options survey.Options, surveyPython string) (survey.Report, error) {
 	switch strings.ToLower(filepath.Ext(material.Name)) {
 	case ".xlsx":
 		file, err := s.openSurveyWorkbook(material)
@@ -226,6 +245,8 @@ func (s *Store) analyzeSurveyMaterial(material Material, options survey.Options)
 			return survey.Report{}, errSurveyTooLarge
 		}
 		return report, asSurveyAnalysisError(err)
+	case ".xls", ".sav":
+		return s.analyzeLegacySurveyMaterial(ctx, material, options, surveyPython)
 	default:
 		return survey.Report{}, errSurveyFormat
 	}
