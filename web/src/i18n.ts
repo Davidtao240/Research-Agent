@@ -153,6 +153,36 @@ const zhMessages = {
   'assistant.emptyProjectHint': '打开或新建项目后，可在此快速跳转对话区、工作流与文本工作区。',
   'assistant.navNotifications': '查看未读通知',
   'assistant.navComponents': '环境组件检查',
+
+  // New 3-Pane Shell & Navigation
+  'shell.system': '工作台系统',
+  'shell.backToWorkspace': '返回工作区',
+  'shell.copilotOpen': '展开 AI 协同侧栏',
+  'shell.copilotClose': '收起 AI 协同侧栏',
+  'shell.copilotTitle': 'AI 科研协同',
+  'shell.createSubtitle': '选择研究模板、用自然语言草拟，或导入已有项目归档 ZIP 快速开启本地隔离工作区。',
+  'shell.createTabForm': '模板建项',
+  'shell.createTabDraft': '对话草拟',
+  'shell.createTabImport': '归档导入',
+  'shell.templateCatAll': '全部模板',
+  'shell.templateCatResearch': '科研与论文',
+  'shell.templateCatAcademic': '学位与课程',
+  'shell.templateCatData': '竞赛与实证',
+  'shell.templateCatSpecial': '专项与工程',
+  'shell.templateSteps': '步工作流',
+  'shell.templateFreeform': '自由协同',
+  'shell.systemTitle': '环境与系统配置',
+  'shell.systemSubtitle': '管理自带模型连接、远程配对计算节点、工作区一致性备份与本机外部排版/计算组件。',
+
+  // Project Domain Tabs
+  'tab.overview': '总览与记忆',
+  'tab.workflow': '自动工作流',
+  'tab.manuscript': '稿件与排版',
+  'tab.materials': '资料与文献',
+  'tab.compute': '实验与市调',
+  'tab.diagrams': '图表与成果',
+  'tab.conversation': '对话协同',
+  'tab.settings': '项目设置',
 } as const
 
 export type I18nKey = keyof typeof zhMessages
@@ -307,6 +337,36 @@ const enMessages: Record<I18nKey, string> = {
   'assistant.emptyProjectHint': 'Open or create a project to jump directly to conversation, workflow, or manuscript workspace.',
   'assistant.navNotifications': 'Notifications',
   'assistant.navComponents': 'Components',
+
+  // New 3-Pane Shell & Navigation
+  'shell.system': 'System',
+  'shell.backToWorkspace': 'Back to Workspace',
+  'shell.copilotOpen': 'Open AI Copilot',
+  'shell.copilotClose': 'Close AI Copilot',
+  'shell.copilotTitle': 'AI Research Copilot',
+  'shell.createSubtitle': 'Start an isolated local workspace from a structured template, a conversational draft, or an exported project archive.',
+  'shell.createTabForm': 'Templates',
+  'shell.createTabDraft': 'Draft Chat',
+  'shell.createTabImport': 'Import ZIP',
+  'shell.templateCatAll': 'All Templates',
+  'shell.templateCatResearch': 'Papers & Review',
+  'shell.templateCatAcademic': 'Thesis & Course',
+  'shell.templateCatData': 'Contests & Data',
+  'shell.templateCatSpecial': 'Special & Apps',
+  'shell.templateSteps': 'steps',
+  'shell.templateFreeform': 'Flexible',
+  'shell.systemTitle': 'System & Environment',
+  'shell.systemSubtitle': 'Configure your model endpoints, compute nodes, workspace backups, and local rendering/compute components.',
+
+  // Project Domain Tabs
+  'tab.overview': 'Overview',
+  'tab.workflow': 'Workflow',
+  'tab.manuscript': 'Manuscripts',
+  'tab.materials': 'Materials',
+  'tab.compute': 'Lab & Survey',
+  'tab.diagrams': 'Diagrams & Output',
+  'tab.conversation': 'Conversation',
+  'tab.settings': 'Settings',
 }
 
 const messages: Record<WorkbenchLanguage, Record<I18nKey, string>> = {
