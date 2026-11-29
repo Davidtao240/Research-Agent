@@ -249,6 +249,19 @@ interface WorkflowModelOption {
   reasoningEffort?: string
 }
 
+export interface WorkflowEvidenceTask {
+  taskId: string
+  instruction: string
+  inputPath: string
+  inputVersionId: string
+  inputSha256: string
+  pairedRows: number
+  skippedRows: number
+  baselineMean: string
+  variantMean: string
+  meanDifference: string
+}
+
 export interface WorkflowRun extends WorkflowRunSummary {
   workflowKey: string
   projectTitle?: string
@@ -272,6 +285,7 @@ export interface WorkflowRun extends WorkflowRunSummary {
   skippedSteps?: string[]
   stepOrder?: string[]
   maxStepRetries?: number
+  evidenceTasks?: WorkflowEvidenceTask[]
   scope: { startStep: string; endStep: string }
   steps: WorkflowStep[]
 }
@@ -302,6 +316,7 @@ export interface StartWorkflowInput {
   skippedSteps?: string[]
   stepOrder?: string[]
   maxStepRetries?: number
+  evidenceTaskIds?: string[]
   throughStep?: string
 }
 
@@ -499,6 +514,15 @@ function isWorkflowModelOption(value: unknown): value is WorkflowModelOption {
     && (option.reasoningEffort === undefined || typeof option.reasoningEffort === 'string')
 }
 
+function isWorkflowEvidenceTask(value: unknown): value is WorkflowEvidenceTask {
+  const item = value as Partial<WorkflowEvidenceTask> | null
+  return !!item && isPathId(item.taskId) && typeof item.instruction === 'string'
+    && typeof item.inputPath === 'string' && isPathId(item.inputVersionId)
+    && typeof item.inputSha256 === 'string' && typeof item.pairedRows === 'number'
+    && typeof item.skippedRows === 'number' && typeof item.baselineMean === 'string'
+    && typeof item.variantMean === 'string' && typeof item.meanDifference === 'string'
+}
+
 function isRun(value: unknown): value is WorkflowRun {
   const run = value as Partial<WorkflowRun> | null
   return !!run && typeof run.workflowKey === 'string' && typeof run.revision === 'number' && Number.isSafeInteger(run.revision)
@@ -523,6 +547,7 @@ function isRun(value: unknown): value is WorkflowRun {
     && (run.skippedSteps === undefined || (Array.isArray(run.skippedSteps) && run.skippedSteps.every((item) => typeof item === 'string')))
     && (run.stepOrder === undefined || (Array.isArray(run.stepOrder) && run.stepOrder.every((item) => typeof item === 'string')))
     && (run.maxStepRetries === undefined || (typeof run.maxStepRetries === 'number' && Number.isSafeInteger(run.maxStepRetries) && run.maxStepRetries >= 1))
+    && (run.evidenceTasks === undefined || (Array.isArray(run.evidenceTasks) && run.evidenceTasks.every(isWorkflowEvidenceTask)))
     && isScope(run.scope, run.steps) && isRunSummary(run)
 }
 

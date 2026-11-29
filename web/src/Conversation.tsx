@@ -19,6 +19,7 @@ import type {
 } from './turns'
 
 type StopState = { turnId: string; kind: 'pending' } | { turnId: string; kind: 'error'; message: string }
+const modelRunBudgetExceededMessage = '项目模型运行次数已达技术上限，请在「项目管理」调高上限后继续原步骤/对话。'
 
 function latestTurn(current: Turn | undefined, snapshot: Turn) {
   // On a tie, the full snapshot can supply text missing from the local event stream.
@@ -328,10 +329,11 @@ export function Conversation({ projectId, defaultTurnMode = 'CHAT', autoFocus = 
       setConnectionLost(false)
     } catch (err) {
       if (controller.signal.aborted) return
-      if (err instanceof ProjectApiError && err.status === 422 && err.code === 'CONVERSATION_MODEL_UNAVAILABLE') {
+      const budgetExceeded = err instanceof ProjectApiError && err.code === 'MODEL_RUN_BUDGET_EXCEEDED'
+      if (budgetExceeded || (err instanceof ProjectApiError && err.status === 422 && err.code === 'CONVERSATION_MODEL_UNAVAILABLE')) {
         discardAttemptKeepingDraft()
       }
-      setError(errorMessage(err))
+      setError(budgetExceeded ? modelRunBudgetExceededMessage : errorMessage(err))
     } finally {
       submission.current = null
       if (!controller.signal.aborted) setSending(false)

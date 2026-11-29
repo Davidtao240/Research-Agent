@@ -345,6 +345,19 @@ export interface ProjectMissingEvidenceFile {
   reason: string
 }
 
+export interface ProjectExperimentLog {
+  kind: 'comparison' | 'script'
+  id: string
+  title: string
+  status: string
+  inputPath?: string
+  inputSha256?: string
+  metric: string
+  exitCode?: number
+  createdAt: string
+  finishedAt?: string
+}
+
 export interface ProjectMemorySummary {
   project: {
     projectId: string
@@ -363,6 +376,7 @@ export interface ProjectMemorySummary {
   evidenceChain: ProjectEvidenceChainItem[]
   affectedClaims: ProjectAffectedClaim[]
   missingEvidenceFiles: ProjectMissingEvidenceFile[]
+  experimentLogs: ProjectExperimentLog[]
 }
 
 function isNonNegativeInt(value: unknown): value is number {
@@ -418,6 +432,7 @@ function isProjectMemorySummary(value: unknown): value is ProjectMemorySummary {
     && Array.isArray(value.evidenceChain)
     && Array.isArray(value.affectedClaims)
     && Array.isArray(value.missingEvidenceFiles)
+    && Array.isArray(value.experimentLogs)
 }
 
 export function getProjectDeletePreview(projectId: string, signal: AbortSignal) {

@@ -7,13 +7,17 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
 	"research-agent/internal/literature"
 )
 
-const projectMemoryBriefMaxRunes = 800
+const (
+	projectMemoryBriefMaxRunes = 800
+	projectMemoryMaxExpLogs    = 20
+)
 
 type ProjectMemorySummary struct {
 	Project                  projectMemoryMeta            `json:"project"`
@@ -24,6 +28,20 @@ type ProjectMemorySummary struct {
 	EvidenceChain            []projectEvidenceChain       `json:"evidenceChain"`
 	AffectedClaims           []projectAffectedClaim       `json:"affectedClaims"`
 	MissingEvidenceFiles     []projectMissingEvidenceFile `json:"missingEvidenceFiles"`
+	ExperimentLogs           []projectExperimentLog       `json:"experimentLogs"`
+}
+
+type projectExperimentLog struct {
+	Kind        string `json:"kind"`
+	ID          string `json:"id"`
+	Title       string `json:"title"`
+	Status      string `json:"status"`
+	InputPath   string `json:"inputPath,omitempty"`
+	InputSHA256 string `json:"inputSha256,omitempty"`
+	Metric      string `json:"metric"`
+	ExitCode    *int   `json:"exitCode,omitempty"`
+	CreatedAt   string `json:"createdAt"`
+	FinishedAt  string `json:"finishedAt,omitempty"`
 }
 
 type projectAffectedClaim struct {
@@ -143,6 +161,7 @@ func (s *Store) projectMemorySummary(ctx context.Context, projectID string) (Pro
 		EvidenceChain:        make([]projectEvidenceChain, 0),
 		AffectedClaims:       make([]projectAffectedClaim, 0),
 		MissingEvidenceFiles: make([]projectMissingEvidenceFile, 0),
+		ExperimentLogs:       make([]projectExperimentLog, 0),
 	}
 
 	if briefFile, err := currentWorkspaceFile(ctx, tx, projectID, "research/brief.md"); err == nil {
@@ -371,7 +390,144 @@ func (s *Store) projectMemorySummary(ctx context.Context, projectID string) (Pro
 		}
 	}
 
+	expLogs, err := listProjectExperimentLogs(ctx, tx, projectID)
+	if err != nil {
+		return ProjectMemorySummary{}, err
+	}
+	summary.ExperimentLogs = expLogs
+
 	return summary, nil
+}
+
+func listProjectExperimentLogs(ctx context.Context, tx *sql.Tx, projectID string) ([]projectExperimentLog, error) {
+	logs := make([]projectExperimentLog, 0)
+
+	compRows, err := tx.QueryContext(ctx, `SELECT task_id, instruction, status, inputs_json, result_json, message, created_at
+		FROM tasks
+		WHERE project_id = ? AND kind = ? AND status IN ('SUCCEEDED', 'FAILED') AND `+standaloneTask+`
+		ORDER BY ordinal DESC LIMIT ?`, projectID, experimentComparisonTask, projectMemoryMaxExpLogs)
+	if err != nil {
+		return nil, err
+	}
+	for compRows.Next() {
+		var taskID, instruction, status, inputsJSON, resultJSON, message, createdAt string
+		if err := compRows.Scan(&taskID, &instruction, &status, &inputsJSON, &resultJSON, &message, &createdAt); err != nil {
+			compRows.Close()
+			return nil, err
+		}
+		entry := projectExperimentLog{
+			Kind:      "comparison",
+			ID:        taskID,
+			Title:     instruction,
+			Status:    status,
+			CreatedAt: createdAt,
+		}
+		var inputs []taskInput
+		if json.Unmarshal([]byte(inputsJSON), &inputs) == nil && len(inputs) > 0 {
+			entry.InputPath = inputs[0].Path
+			entry.InputSHA256 = inputs[0].SHA256
+		}
+		if status == taskSucceeded && resultJSON != "" {
+			var report experimentComparisonReport
+			if json.Unmarshal([]byte(resultJSON), &report) == nil {
+				if entry.InputPath == "" {
+					entry.InputPath = report.Input.Path
+				}
+				if entry.InputSHA256 == "" {
+					entry.InputSHA256 = report.Input.SHA256
+				}
+				entry.Metric = fmt.Sprintf("基线均值 %s / 方案均值 %s / 平均差 %s（有效 %d 行）",
+					report.Metrics.BaselineMean, report.Metrics.VariantMean, report.Metrics.MeanDifference, report.Metrics.PairedRows)
+			}
+		}
+		if entry.Metric == "" {
+			if message != "" {
+				entry.Metric = message
+			} else if status == taskSucceeded {
+				entry.Metric = "配对计算完成"
+			} else {
+				entry.Metric = "计算失败"
+			}
+		}
+		logs = append(logs, entry)
+	}
+	if err := compRows.Err(); err != nil {
+		compRows.Close()
+		return nil, err
+	}
+	compRows.Close()
+
+	scriptRows, err := tx.QueryContext(ctx, `SELECT run_id, script_path, script_sha256, input_path, input_sha256, status, exit_code, error_message, created_at, finished_at
+		FROM script_runs
+		WHERE project_id = ? AND status IN ('SUCCEEDED', 'FAILED', 'TIMED_OUT')
+		ORDER BY ordinal DESC LIMIT ?`, projectID, projectMemoryMaxExpLogs)
+	if err != nil {
+		return nil, err
+	}
+	for scriptRows.Next() {
+		var runID, scriptPath, scriptSHA, inputPath, inputSHA, status, errMsg, createdAt, finishedAt string
+		var exitCode sql.NullInt64
+		if err := scriptRows.Scan(&runID, &scriptPath, &scriptSHA, &inputPath, &inputSHA, &status, &exitCode, &errMsg, &createdAt, &finishedAt); err != nil {
+			scriptRows.Close()
+			return nil, err
+		}
+		entry := projectExperimentLog{
+			Kind:       "script",
+			ID:         runID,
+			Title:      scriptPath,
+			Status:     status,
+			InputPath:  inputPath,
+			InputSHA256: inputSHA,
+			CreatedAt:  createdAt,
+			FinishedAt: finishedAt,
+		}
+		if entry.InputPath == "" {
+			entry.InputPath = scriptPath
+		}
+		if entry.InputSHA256 == "" {
+			entry.InputSHA256 = scriptSHA
+		}
+		if exitCode.Valid {
+			code := int(exitCode.Int64)
+			entry.ExitCode = &code
+			entry.Metric = fmt.Sprintf("退出码 %d", code)
+			if errMsg != "" {
+				entry.Metric += " · " + errMsg
+			}
+		} else if errMsg != "" {
+			entry.Metric = errMsg
+		} else if status == scriptStatusTimedOut {
+			entry.Metric = "执行超时"
+		} else {
+			entry.Metric = status
+		}
+		logs = append(logs, entry)
+	}
+	if err := scriptRows.Err(); err != nil {
+		scriptRows.Close()
+		return nil, err
+	}
+	scriptRows.Close()
+
+	logTime := func(item projectExperimentLog) string {
+		if item.FinishedAt != "" {
+			return item.FinishedAt
+		}
+		return item.CreatedAt
+	}
+	slices.SortFunc(logs, func(a, b projectExperimentLog) int {
+		if cmp := strings.Compare(logTime(b), logTime(a)); cmp != 0 {
+			return cmp
+		}
+		if cmp := strings.Compare(b.CreatedAt, a.CreatedAt); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(b.ID, a.ID)
+	})
+	if len(logs) > projectMemoryMaxExpLogs {
+		logs = logs[:projectMemoryMaxExpLogs]
+	}
+	return logs, nil
 }
 
 func (s *Store) handleProjectMemorySummary(w http.ResponseWriter, r *http.Request) {

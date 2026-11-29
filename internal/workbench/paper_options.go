@@ -34,7 +34,7 @@ func workflowStartSettings(ctx context.Context, tx *sql.Tx, projectID, key, acti
 		if err != nil {
 			return "", 0, err
 		}
-		options, err = applyWorkflowRunConfig(options, key, action, req)
+		options, err = applyWorkflowRunConfig(ctx, tx, projectID, options, key, action, req)
 		return options, 0, err
 	}
 	if req.Patent != nil {
@@ -48,7 +48,7 @@ func workflowStartSettings(ctx context.Context, tx *sql.Tx, projectID, key, acti
 		if err != nil {
 			return "", 0, err
 		}
-		options, err = applyWorkflowRunConfig(options, key, action, req)
+		options, err = applyWorkflowRunConfig(ctx, tx, projectID, options, key, action, req)
 		return options, 0, err
 	}
 	if req.Software != nil {
@@ -62,7 +62,7 @@ func workflowStartSettings(ctx context.Context, tx *sql.Tx, projectID, key, acti
 		if err != nil {
 			return "", 0, err
 		}
-		options, err = applyWorkflowRunConfig(options, key, action, req)
+		options, err = applyWorkflowRunConfig(ctx, tx, projectID, options, key, action, req)
 		return options, 0, err
 	}
 	if req.Course != nil {
@@ -80,7 +80,7 @@ func workflowStartSettings(ctx context.Context, tx *sql.Tx, projectID, key, acti
 		if err != nil {
 			return "", 0, err
 		}
-		merged, err := applyWorkflowRunConfig(string(body), key, action, req)
+		merged, err := applyWorkflowRunConfig(ctx, tx, projectID, string(body), key, action, req)
 		return merged, options.TargetSources, err
 	}
 	if req.Proposal != nil {
@@ -94,7 +94,7 @@ func workflowStartSettings(ctx context.Context, tx *sql.Tx, projectID, key, acti
 	if err != nil {
 		return "", 0, err
 	}
-	options, err = applyWorkflowRunConfig(options, key, action, req)
+	options, err = applyWorkflowRunConfig(ctx, tx, projectID, options, key, action, req)
 	return options, target, err
 }
 

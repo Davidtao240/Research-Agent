@@ -35,6 +35,7 @@ const pollInterval = 1_000
 const requestTimeout = 10_000
 const topicRequirementsLimit = 4 * 1024
 const softwareRegistrationV2 = 'software-registration-v2'
+const modelRunBudgetExceededMessage = '项目模型运行次数已达技术上限，请在「项目管理」调高上限后继续原步骤/对话。'
 
 type Attempt =
   | { kind: 'start'; input: StartWorkflowInput }
@@ -79,6 +80,9 @@ function WorkflowRunContext({ run }: { run: WorkflowRun }) {
       {run.maxStepRetries !== undefined && <>单步重试上限 {run.maxStepRetries} 次</>}
       {run.skippedSteps?.length ? ` · 启动时跳过步骤：${run.skippedSteps.join('、')}` : ''}
       {run.stepOrder?.length ? ` · 自定义步骤顺序：${run.steps.map((s) => s.title).join(' → ')}` : ''}
+    </p>}
+    {run.evidenceTasks && run.evidenceTasks.length > 0 && <p className="workflow-note">
+      本轮已衔接配对计算回执 {run.evidenceTasks.length} 份（{run.evidenceTasks.map((item) => item.inputPath).join('、')}）
     </p>}
   </>
 }
@@ -646,13 +650,14 @@ export function WorkflowPanel({ projectId, templateId, onManuscriptSaved, refres
           && document.activeElement === control) heading.current?.focus()
         refresh()
       } else {
-        const message = errorMessage(error)
+        const budgetExceeded = error instanceof ProjectApiError && error.code === 'MODEL_RUN_BUDGET_EXCEEDED'
+        const message = budgetExceeded ? modelRunBudgetExceededMessage : errorMessage(error)
         if (attempt?.kind === 'accept') setAcceptError({ ...attempt.input, message })
         else setActionError(message)
         const modelRejected = error instanceof ProjectApiError && error.code === 'MODEL_UNAVAILABLE'
         if (modelRejected) setSnapshot((current) => current && { ...current, modelConfigured: false })
         // Retain the full payload if the server may have applied it before the response failed.
-        const rejected = modelRejected || (error instanceof ProjectApiError && error.status >= 400 && error.status < 500
+        const rejected = modelRejected || budgetExceeded || (error instanceof ProjectApiError && error.status >= 400 && error.status < 500
           && error.status !== 408 && error.status !== 429)
         setRetry(rejected ? null : attempt)
       }

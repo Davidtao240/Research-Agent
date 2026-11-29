@@ -191,3 +191,54 @@ func TestVerifySeparatesNotFoundFromUpstreamFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestCrossrefAbstractJATSAndOpenAccessLink(t *testing.T) {
+	client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/works" {
+			io.WriteString(w, `{"status":"ok","message-type":"work-list","message":{"items":[
+				{
+					"DOI":"10.5555/oa.jats.2026",
+					"title":["Open Access JATS Study"],
+					"abstract":"<jats:title>Abstract</jats:title><jats:p>Signal &amp; noise <jats:italic>ratio</jats:italic><!-- note --> improved.</jats:p><jats:p>Second paragraph.</jats:p>",
+					"link":[
+						{"URL":"http://insecure.example/paper.pdf","content-type":"application/pdf"},
+						{"URL":"javascript:alert(1)","content-type":"text/html"},
+						{"URL":"https://user:pass@blocked.example/paper.pdf","content-type":"application/pdf"},
+						{"URL":"https://oa.example.org/html/article","content-type":"text/html"},
+						{"URL":"https://oa.example.org/pdf/article.pdf","content-type":"application/pdf"}
+					]
+				},
+				{
+					"DOI":"10.5555/plain.2026",
+					"title":["No Abstract Or Link"]
+				}
+			]}}`)
+			return
+		}
+		http.NotFound(w, r)
+	})
+	works, err := client.Search(context.Background(), "jats oa", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(works) != 2 {
+		t.Fatalf("expected 2 works, got %d", len(works))
+	}
+	first := works[0]
+	if first.Abstract != "Abstract Signal & noise ratio improved. Second paragraph." {
+		t.Fatalf("unexpected cleaned JATS abstract: %q", first.Abstract)
+	}
+	if first.URL != "https://doi.org/10.5555/oa.jats.2026" {
+		t.Fatalf("unexpected canonical DOI url: %q", first.URL)
+	}
+	if first.OpenAccessURL != "https://oa.example.org/pdf/article.pdf" {
+		t.Fatalf("expected preferred https PDF openAccessUrl, got %q", first.OpenAccessURL)
+	}
+	raw, err := json.Marshal(works[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"abstract"`) || strings.Contains(string(raw), `"openAccessUrl"`) {
+		t.Fatalf("empty optional fields should be omitted from JSON: %s", string(raw))
+	}
+}

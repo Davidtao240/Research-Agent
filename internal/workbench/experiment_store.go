@@ -113,10 +113,11 @@ type WorkflowRun struct {
 	Software            *softwareSettings    `json:"software,omitempty"`
 	Patent              *patentSettings      `json:"patent,omitempty"`
 	Contest             *mathModelingContest `json:"contest,omitempty"`
-	SkippedSteps        []string             `json:"skippedSteps,omitempty"`
-	StepOrder           []string             `json:"stepOrder,omitempty"`
-	MaxStepRetries      int                  `json:"maxStepRetries,omitempty"`
-	Model               string               `json:"model,omitempty"`
+	SkippedSteps        []string               `json:"skippedSteps,omitempty"`
+	StepOrder           []string               `json:"stepOrder,omitempty"`
+	MaxStepRetries      int                    `json:"maxStepRetries,omitempty"`
+	EvidenceTasks       []workflowEvidenceTask `json:"evidenceTasks,omitempty"`
+	Model               string                 `json:"model,omitempty"`
 	ReasoningEffort     string            `json:"reasoningEffort,omitempty"`
 	modelID             string
 	modelConnection     string
@@ -165,6 +166,7 @@ type workflowRequest struct {
 	SkippedSteps     []string          `json:"skippedSteps"`
 	StepOrder        []string          `json:"stepOrder"`
 	MaxStepRetries   int               `json:"maxStepRetries"`
+	EvidenceTaskIDs  []string          `json:"evidenceTaskIds"`
 	ModelID          string            `json:"modelId"`
 	StepModelIDs     map[string]string `json:"stepModelIds"`
 	sourceTurnID     string
@@ -228,6 +230,7 @@ func readWorkflow(ctx context.Context, tx *sql.Tx, projectID, runID string) (Wor
 	run.SkippedSteps = runCfg.SkippedSteps
 	run.StepOrder = runCfg.StepOrder
 	run.MaxStepRetries = runCfg.MaxStepRetries
+	run.EvidenceTasks = runCfg.EvidenceTasks
 	if run.MaxStepRetries == 0 {
 		run.MaxStepRetries = defaultMaxStepRetries
 	}
@@ -720,9 +723,11 @@ func finishWorkflowStep(ctx context.Context, tx *sql.Tx, projectID string, task 
 			step = nextStep
 		}
 	}
+	pausedByBudget := false
 	if status == taskQueued && stages[step].prompt != "" {
 		if err := checkProjectModelRunBudget(ctx, tx, projectID); errors.Is(err, errModelRunBudgetExceeded) {
 			status = workflowPaused
+			pausedByBudget = true
 		} else if err != nil {
 			return err
 		}
@@ -757,13 +762,19 @@ func finishWorkflowStep(ctx context.Context, tx *sql.Tx, projectID string, task 
 		if step >= 0 && step < len(stages) {
 			nextStepKey = stages[step].key
 		}
+		checkpointPayload := map[string]any{
+			"runId":       task.workflowRunID,
+			"workflowKey": workflowKey,
+			"status":      finalRunStatus,
+			"nextStepKey": nextStepKey,
+		}
+		checkpointSummary := fmt.Sprintf("工作流到达检查点或暂停（%s）", finalRunStatus)
+		if pausedByBudget {
+			checkpointPayload["reason"] = "MODEL_RUN_BUDGET_EXCEEDED"
+			checkpointSummary = "工作流因项目模型运行次数达技术上限而暂停，调高上限后可继续原步骤"
+		}
 		if err := appendProjectEvent(ctx, tx, projectID, projectEventWorkflowCheckpoint, task.workflowRunID,
-			fmt.Sprintf("工作流到达检查点或暂停（%s）", finalRunStatus), map[string]any{
-				"runId":       task.workflowRunID,
-				"workflowKey": workflowKey,
-				"status":      finalRunStatus,
-				"nextStepKey": nextStepKey,
-			}); err != nil {
+			checkpointSummary, checkpointPayload); err != nil {
 			return err
 		}
 	}

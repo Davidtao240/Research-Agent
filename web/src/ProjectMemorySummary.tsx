@@ -16,9 +16,12 @@ const workflowStatusLabels: Record<string, string> = {
   WAITING_CONFIRMATION: '等待确认',
   SUCCEEDED: '已完成',
   FAILED: '失败',
+  TIMED_OUT: '已超时',
   CANCELLED: '已取消',
   INTERRUPTED: '已中断',
 }
+
+const experimentDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' })
 
 export function ProjectMemorySummary({ projectId }: { projectId: string }) {
   const locale = useLocale()
@@ -177,6 +180,62 @@ export function ProjectMemorySummary({ projectId }: { projectId: string }) {
                     </li>
                   ))}
                 </ul>
+              )}
+            </div>
+            <div className="project-memory-section" aria-label="结构化实验记录">
+              <h5>结构化实验记录（{data.experimentLogs.length} 条）</h5>
+              {data.experimentLogs.length === 0 ? (
+                <p className="project-management-help">
+                  暂无已完成或失败的配对计算与受限本机脚本执行记录。
+                </p>
+              ) : (
+                <div className="project-memory-table-wrap">
+                  <table className="project-memory-table" aria-label="结构化实验记录表">
+                    <thead>
+                      <tr>
+                        <th scope="col">类型</th>
+                        <th scope="col">说明 / 脚本路径</th>
+                        <th scope="col">状态</th>
+                        <th scope="col">输入 SHA-256</th>
+                        <th scope="col">关键指标 / 退出码</th>
+                        <th scope="col">时间</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {data.experimentLogs.map((log) => {
+                        const timestamp = log.finishedAt || log.createdAt
+                        const parsedTime = Date.parse(timestamp)
+                        return (
+                          <tr key={`${log.kind}-${log.id}`} data-experiment-log-kind={log.kind}>
+                            <td>
+                              <span className="project-memory-badge">
+                                {log.kind === 'comparison' ? '配对计算' : '受限脚本'}
+                              </span>
+                            </td>
+                            <td dir="auto">{log.title}</td>
+                            <td>
+                              <span className={log.status === 'SUCCEEDED' ? 'project-memory-badge' : 'project-memory-warn'}>
+                                {workflowStatusLabels[log.status] ?? log.status}
+                              </span>
+                            </td>
+                            <td>
+                              {log.inputPath && <code className="project-memory-path">{log.inputPath}</code>}
+                              {log.inputSha256 && (
+                                <code title={log.inputSha256}> {log.inputSha256.slice(0, 8)}</code>
+                              )}
+                            </td>
+                            <td dir="auto">{log.metric}</td>
+                            <td>
+                              <time dateTime={timestamp}>
+                                {Number.isFinite(parsedTime) ? experimentDate.format(new Date(parsedTime)) : timestamp}
+                              </time>
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </div>
               )}
             </div>
             <div className="project-memory-section" aria-label="缺证据提醒">

@@ -9,6 +9,7 @@ export interface Work {
   authors?: string[]
   abstract?: string
   url?: string
+  openAccessUrl?: string
 }
 
 export interface Citation extends Work {
@@ -28,7 +29,7 @@ function isDOI(value: unknown): value is string {
 function isWork(value: unknown): value is Work {
   const work = value as Partial<Work> | null
   return !!work && isDOI(work.doi)
-    && [work.title, work.journal, work.language, work.abstract, work.url].every((text) => text === undefined || typeof text === 'string')
+    && [work.title, work.journal, work.language, work.abstract, work.url, work.openAccessUrl].every((text) => text === undefined || typeof text === 'string')
     && (work.year === undefined || (typeof work.year === 'number' && Number.isInteger(work.year)))
     && (work.authors === undefined || (Array.isArray(work.authors) && work.authors.every((author) => typeof author === 'string')))
 }

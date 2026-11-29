@@ -1,8 +1,10 @@
 package workbench
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
+	"math/big"
 	"net/http"
 	"path"
 	"regexp"
@@ -21,8 +23,9 @@ var paperCaption = regexp.MustCompile(`^(?:(图|表)[ \t]*|(Figure|Table)[ \t]+)
 var (
 	citeBracketAtPattern = regexp.MustCompile(`\[(@[A-Za-z0-9._:/-]+(?:\s*;\s*@[A-Za-z0-9._:/-]+)*)\]`)
 	citeColonPattern     = regexp.MustCompile(`\[cite:([A-Za-z0-9._:/-]+(?:\s*,\s*[A-Za-z0-9._:/-]+)*)\]`)
-	citeLatexPattern     = regexp.MustCompile(`\\cite[pt]?\{([A-Za-z0-9._:/-]+(?:\s*,\s*[A-Za-z0-9._:/-]+)*)\}`)
-	englishWordPattern   = regexp.MustCompile(`[A-Za-z0-9]+(?:[-'][A-Za-z0-9]+)*`)
+	citeLatexPattern      = regexp.MustCompile(`\\cite[pt]?\{([A-Za-z0-9._:/-]+(?:\s*,\s*[A-Za-z0-9._:/-]+)*)\}`)
+	englishWordPattern    = regexp.MustCompile(`[A-Za-z0-9]+(?:[-'][A-Za-z0-9]+)*`)
+	evidenceNumberPattern = regexp.MustCompile(`[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?%?`)
 )
 
 // paperCaptionKey 按类别和数值编号区分题注。1 到 99999，前导零视为同一编号。
@@ -190,8 +193,72 @@ func checkStageLabel(stage string) string {
 	}
 }
 
+func comparisonMetricLabel(metric string) string {
+	switch metric {
+	case "baselineMean":
+		return "基线均值"
+	case "variantMean":
+		return "方案均值"
+	case "meanDifference":
+		return "平均差"
+	default:
+		return metric
+	}
+}
+
+func evidenceTokenMatchesMetric(token string, target *big.Rat) bool {
+	if target == nil {
+		return false
+	}
+	isPercent := strings.HasSuffix(token, "%")
+	raw := strings.TrimSuffix(token, "%")
+	cand, ok := new(big.Rat).SetString(raw)
+	if !ok {
+		return false
+	}
+	decimalPlaces := 0
+	mantissa := raw
+	if idx := strings.IndexAny(mantissa, "eE"); idx >= 0 {
+		mantissa = mantissa[:idx]
+	}
+	if dot := strings.IndexByte(mantissa, '.'); dot >= 0 {
+		decimalPlaces = len(mantissa) - dot - 1
+	}
+	if isPercent {
+		cand.Quo(cand, big.NewRat(100, 1))
+		decimalPlaces += 2
+	}
+	if cand.Cmp(target) == 0 {
+		return true
+	}
+	if decimalPlaces <= 0 || strings.ContainsAny(raw, "eE") {
+		return false
+	}
+	// Allow standard half-ULP rounding when the manuscript writes a rounded decimal value.
+	denom := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(decimalPlaces)), nil)
+	denom.Mul(denom, big.NewInt(2))
+	halfULP := new(big.Rat).SetFrac(big.NewInt(1), denom)
+	diff := new(big.Rat).Sub(target, cand)
+	diff.Abs(diff)
+	return diff.Cmp(halfULP) <= 0
+}
+
+func evidenceLinkLine(source string, startByte int) int {
+	if startByte < 0 {
+		startByte = 0
+	}
+	if startByte > len(source) {
+		startByte = len(source)
+	}
+	return 1 + strings.Count(source[:startByte], "\n")
+}
+
 // paperCheckDetailed runs a deterministic stage-aware manuscript check with citation verification and line diagnostics.
 func paperCheckDetailed(source string, stage string, validCiteKeys map[string]bool) paperCheckReport {
+	return paperCheckDetailedWithEvidence(source, stage, validCiteKeys, nil)
+}
+
+func paperCheckDetailedWithEvidence(source string, stage string, validCiteKeys map[string]bool, links []manuscriptEvidenceLink) paperCheckReport {
 	normalizedStage, ok := normalizeCheckStage(stage)
 	if !ok {
 		normalizedStage = "final"
@@ -390,6 +457,38 @@ func paperCheckDetailed(source string, stage string, validCiteKeys map[string]bo
 			Message:  fmt.Sprintf("当前正文篇幅较短（中文 %d 字、英文 %d 词），请确认终稿内容完整。", chineseChars, englishWords),
 		})
 	}
+	for _, link := range links {
+		lineNum := evidenceLinkLine(source, link.Start)
+		metricName := comparisonMetricLabel(link.Metric)
+		if link.SourceChanged {
+			diagnostics = append(diagnostics, paperCheckDiagnostic{
+				Line:     lineNum,
+				Severity: "warning",
+				Rule:     "evidence_source_changed",
+				Message:  fmt.Sprintf("第 %d 行关联的配对指标（%s = %s）数据源 %s 已换版，请按新版数据复验论点。", lineNum, metricName, link.Value, link.Input.Path),
+			})
+		}
+		if nums := evidenceNumberPattern.FindAllString(link.Text, -1); len(nums) > 0 {
+			targetRat, ok := new(big.Rat).SetString(strings.TrimSpace(link.Value))
+			matched := false
+			if ok {
+				for _, tok := range nums {
+					if evidenceTokenMatchesMetric(tok, targetRat) {
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched {
+				diagnostics = append(diagnostics, paperCheckDiagnostic{
+					Line:     lineNum,
+					Severity: "warning",
+					Rule:     "evidence_number_mismatch",
+					Message:  fmt.Sprintf("第 %d 行论点选区中的数字（%s）与关联配对指标（%s = %s）不一致，请核对正文数值。", lineNum, strings.Join(nums, "、"), metricName, link.Value),
+				})
+			}
+		}
+	}
 
 	matched := make([]string, 0, len(matchedCiteSet))
 	for k := range matchedCiteSet {
@@ -504,10 +603,32 @@ func (s *Store) handlePaperCheck(w http.ResponseWriter, r *http.Request) {
 		validCiteKeys[c.DOI] = true
 		validCiteKeys[strings.ToLower(c.DOI)] = true
 	}
-	report := paperCheckDetailed(doc.Content, stage, validCiteKeys)
+	links, err := s.listManuscriptComparisonLinks(ctx, projectID, versionID)
+	if err != nil {
+		writeStoreError(w, "read manuscript evidence for paper check", err)
+		return
+	}
+	report := paperCheckDetailedWithEvidence(doc.Content, stage, validCiteKeys, links)
 	report.SourceVersionID = file.VersionID
 	report.SourcePath = file.Path
 	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Store) listManuscriptComparisonLinks(ctx context.Context, projectID, versionID string) ([]manuscriptEvidenceLink, error) {
+	rows, err := s.db.QueryContext(ctx, selectManuscriptEvidence+` ORDER BY l.ordinal ASC LIMIT ?`, projectID, versionID, maxManuscriptComparisonLinks)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]manuscriptEvidenceLink, 0)
+	for rows.Next() {
+		link, err := scanManuscriptEvidence(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, link)
+	}
+	return items, rows.Err()
 }
 
 // paperCheck reports structural signals for the supplied Markdown version.
