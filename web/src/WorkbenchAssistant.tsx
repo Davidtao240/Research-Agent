@@ -1,4 +1,5 @@
 import { useId, useState } from 'react'
+import { SparkleIcon } from './Icons'
 import { t, useLocale } from './i18n'
 import type { WorkbenchLanguage } from './i18n'
 
@@ -33,9 +34,12 @@ function scrollToSelector(selector: string, openDetails = false) {
   }
 }
 
-export function WorkbenchAssistant({ projectId, language }: {
+export type AssistantQuickTarget = 'conversation' | 'workflow' | 'manuscript' | 'diagrams' | 'components'
+
+export function WorkbenchAssistant({ projectId, language, onQuickNavigate }: {
   projectId: string | null
   language?: WorkbenchLanguage
+  onQuickNavigate?: (target: AssistantQuickTarget) => void
 }) {
   const id = useId()
   const contextLocale = useLocale()
@@ -57,68 +61,82 @@ export function WorkbenchAssistant({ projectId, language }: {
     writeFlag(assistantMutedKey, next)
   }
 
-  return <aside className="workbench-assistant" aria-labelledby={`${id}-heading`} data-open={open} data-muted={muted}>
-    <div className="workbench-assistant-bar">
-      <strong id={`${id}-heading`}>{t(locale, 'assistant.title')}</strong>
-      <div className="workbench-assistant-controls">
-        <button className="button outline workbench-assistant-btn" type="button"
-          aria-pressed={muted} onClick={toggleMuted}>
-          {t(locale, muted ? 'assistant.muted' : 'assistant.mute')}
-        </button>
-        <button className="button outline workbench-assistant-btn" type="button"
-          aria-expanded={open} aria-controls={`${id}-body`} onClick={toggleOpen}>
-          {t(locale, open ? 'assistant.collapse' : 'assistant.open')}
-        </button>
+  function jump(target: AssistantQuickTarget, fallbackSelector: string, openDetails = false) {
+    if (onQuickNavigate) {
+      onQuickNavigate(target)
+      window.setTimeout(() => scrollToSelector(fallbackSelector, openDetails), 60)
+      return
+    }
+    scrollToSelector(fallbackSelector, openDetails)
+  }
+
+  return (
+    <aside className="workbench-assistant" aria-labelledby={`${id}-heading`} data-open={open} data-muted={muted}>
+      <div className="workbench-assistant-bar">
+        <strong id={`${id}-heading`} style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+          <SparkleIcon size={14} />
+          {t(locale, 'assistant.title')}
+        </strong>
+        <div className="workbench-assistant-controls">
+          <button className="button outline workbench-assistant-btn" type="button"
+            aria-pressed={muted} onClick={toggleMuted}>
+            {t(locale, muted ? 'assistant.muted' : 'assistant.mute')}
+          </button>
+          <button className="button outline workbench-assistant-btn" type="button"
+            aria-expanded={open} aria-controls={`${id}-body`} onClick={toggleOpen}>
+            {t(locale, open ? 'assistant.collapse' : 'assistant.open')}
+          </button>
+        </div>
       </div>
-    </div>
-    <div id={`${id}-body`} className="workbench-assistant-body" hidden={!open}>
-      {notificationDenied && (
-        <p className="workbench-assistant-fallback" role="status">
-          {t(locale, 'assistant.desktopDenied')}
-        </p>
-      )}
-      {!notificationSupported && (
-        <p className="workspace-note" role="status">
-          {t(locale, 'assistant.desktopUnsupported')}
-        </p>
-      )}
-      {muted && (
-        <p className="workspace-note" role="status">
-          {t(locale, 'assistant.mutedNotice')}
-        </p>
-      )}
-      <div className="workbench-assistant-links" role="navigation" aria-label={t(locale, 'assistant.quickNav')}>
-        {projectId !== null ? <>
-          <button className="button outline workbench-assistant-btn" type="button"
-            onClick={() => scrollToSelector('#conversation-title')}>
-            {t(locale, 'assistant.navConversation')}
-          </button>
-          <button className="button outline workbench-assistant-btn" type="button"
-            onClick={() => scrollToSelector('.workflow-panel')}>
-            {t(locale, 'assistant.navWorkflow')}
-          </button>
-          <button className="button outline workbench-assistant-btn" type="button"
-            onClick={() => scrollToSelector('#project-workspace')}>
-            {t(locale, 'assistant.navWorkspace')}
-          </button>
-          <button className="button outline workbench-assistant-btn" type="button"
-            onClick={() => scrollToSelector('#project-diagrams', true)}>
-            {t(locale, 'assistant.navDiagrams')}
-          </button>
-        </> : (
-          <p className="workspace-note">
-            {t(locale, 'assistant.emptyProjectHint')}
+      <div id={`${id}-body`} className="workbench-assistant-body" hidden={!open}>
+        {notificationDenied && (
+          <p className="workbench-assistant-fallback" role="status">
+            {t(locale, 'assistant.desktopDenied')}
           </p>
         )}
-        <button className="button outline workbench-assistant-btn" type="button"
-          onClick={() => scrollToSelector('.notifications', true)}>
-          {t(locale, 'assistant.navNotifications')}
-        </button>
-        <button className="button outline workbench-assistant-btn" type="button"
-          onClick={() => scrollToSelector('.workspace-components', true)}>
-          {t(locale, 'assistant.navComponents')}
-        </button>
+        {!notificationSupported && (
+          <p className="workspace-note" role="status">
+            {t(locale, 'assistant.desktopUnsupported')}
+          </p>
+        )}
+        {muted && (
+          <p className="workspace-note" role="status">
+            {t(locale, 'assistant.mutedNotice')}
+          </p>
+        )}
+        <div className="workbench-assistant-links" role="navigation" aria-label={t(locale, 'assistant.quickNav')}>
+          {projectId !== null ? <>
+            <button className="button outline workbench-assistant-btn" type="button"
+              onClick={() => jump('conversation', '#conversation-title')}>
+              {t(locale, 'assistant.navConversation')}
+            </button>
+            <button className="button outline workbench-assistant-btn" type="button"
+              onClick={() => jump('workflow', '.workflow-panel')}>
+              {t(locale, 'assistant.navWorkflow')}
+            </button>
+            <button className="button outline workbench-assistant-btn" type="button"
+              onClick={() => jump('manuscript', '#project-workspace')}>
+              {t(locale, 'assistant.navWorkspace')}
+            </button>
+            <button className="button outline workbench-assistant-btn" type="button"
+              onClick={() => jump('diagrams', '#project-diagrams', true)}>
+              {t(locale, 'assistant.navDiagrams')}
+            </button>
+          </> : (
+            <p className="workspace-note">
+              {t(locale, 'assistant.emptyProjectHint')}
+            </p>
+          )}
+          <button className="button outline workbench-assistant-btn" type="button"
+            onClick={() => scrollToSelector('.notifications', true)}>
+            {t(locale, 'assistant.navNotifications')}
+          </button>
+          <button className="button outline workbench-assistant-btn" type="button"
+            onClick={() => jump('components', '.workspace-components', true)}>
+            {t(locale, 'assistant.navComponents')}
+          </button>
+        </div>
       </div>
-    </div>
-  </aside>
+    </aside>
+  )
 }

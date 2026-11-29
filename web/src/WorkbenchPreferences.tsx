@@ -1,4 +1,5 @@
 import { useId, useLayoutEffect, useState } from 'react'
+import { GlobeIcon, MonitorIcon, MoonIcon, SunIcon } from './Icons'
 import { t } from './i18n'
 import type { WorkbenchLanguage } from './i18n'
 
@@ -80,25 +81,32 @@ export function useWorkbenchPreferences() {
   return { theme, chooseTheme, sidebarHidden, toggleSidebar, language, chooseLanguage }
 }
 
-export function WorkbenchPreferences({ theme, chooseTheme, sidebarHidden, toggleSidebar, language, chooseLanguage }: ReturnType<typeof useWorkbenchPreferences>) {
+export function WorkbenchPreferences({ theme, chooseTheme, language, chooseLanguage }: Pick<
+  ReturnType<typeof useWorkbenchPreferences>,
+  'theme' | 'chooseTheme' | 'language' | 'chooseLanguage'
+>) {
   const themeId = useId()
   const langId = useId()
+  const ThemeGlyph = theme === 'dark' ? MoonIcon : theme === 'light' ? SunIcon : MonitorIcon
 
-  return <div className="workbench-preferences">
-    <div className="workbench-theme field">
-      <label htmlFor={themeId}>{t(language, 'prefs.theme')}</label>
-      <select id={themeId} value={theme} onChange={event => chooseTheme(event.currentTarget.value as Theme)}>
-        {themeOptions.map((value) => <option key={value} value={value}>{t(language, `prefs.theme.${value}`)}</option>)}
-      </select>
+  return (
+    <div className="workbench-preferences">
+      <div className="workbench-theme">
+        <ThemeGlyph size={15} />
+        <label htmlFor={themeId}>{t(language, 'prefs.theme')}</label>
+        <select id={themeId} aria-label={t(language, 'prefs.theme')} value={theme}
+          onChange={event => chooseTheme(event.currentTarget.value as Theme)}>
+          {themeOptions.map((value) => <option key={value} value={value}>{t(language, `prefs.theme.${value}`)}</option>)}
+        </select>
+      </div>
+      <div className="workbench-theme">
+        <GlobeIcon size={15} />
+        <label htmlFor={langId}>{t(language, 'prefs.language')}</label>
+        <select id={langId} aria-label={t(language, 'prefs.language')} value={language}
+          onChange={event => chooseLanguage(event.currentTarget.value as WorkbenchLanguage)}>
+          {Object.entries(languageLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        </select>
+      </div>
     </div>
-    <div className="workbench-theme field">
-      <label htmlFor={langId}>{t(language, 'prefs.language')}</label>
-      <select id={langId} value={language} onChange={event => chooseLanguage(event.currentTarget.value as WorkbenchLanguage)}>
-        {Object.entries(languageLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-      </select>
-    </div>
-    <button className="button outline" type="button" aria-expanded={!sidebarHidden} aria-controls="project-index" onClick={toggleSidebar}>
-      {t(language, sidebarHidden ? 'prefs.showProjects' : 'prefs.hideProjects')}
-    </button>
-  </div>
+  )
 }

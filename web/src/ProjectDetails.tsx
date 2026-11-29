@@ -1,4 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
+import {
+  ChatIcon, CloseIcon, DiagramIcon, LabIcon, ManuscriptIcon, MaterialsIcon,
+  OverviewIcon, SettingsIcon, SparkleIcon, WorkflowIcon,
+} from './Icons'
 import { t, useLocale } from './i18n'
 import { Conversation } from './Conversation'
 import type { CreateProjectLaunchOptions } from './CreateProjectForm'
@@ -33,6 +37,16 @@ import {
 import type { ManuscriptSelection, ManuscriptSelectionInput, TurnReference } from './turns'
 import { workspaceBundleItemKey } from './workspace'
 import type { FileRecord } from './workspace'
+
+export type ProjectDomainTab =
+  | 'overview'
+  | 'workflow'
+  | 'manuscript'
+  | 'materials'
+  | 'compute'
+  | 'diagrams'
+  | 'conversation'
+  | 'settings'
 
 const dateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium' })
 const dateTimeFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })
@@ -81,18 +95,41 @@ function readManuscriptSelections(key: string): ManuscriptSelection[] {
   }
 }
 
-export function ProjectDetails({ projectId, launch, taskLink, workflowRunLink, reviewLink, onUpdated, onDeleted }: {
+function initialDomainTab(
+  launch?: CreateProjectLaunchOptions,
+  taskLink?: TaskLink,
+  workflowRunLink?: WorkflowRunLink,
+  reviewLink?: ReviewLink,
+): ProjectDomainTab {
+  if (workflowRunLink || launch?.startMode === 'start_workflow') return 'workflow'
+  if (taskLink) return 'compute'
+  if (reviewLink) return 'overview'
+  if (launch?.startMode === 'collaborate') return 'conversation'
+  return 'overview'
+}
+
+export function ProjectDetails({
+  projectId, launch, taskLink, workflowRunLink, reviewLink,
+  copilotOpen = false, onToggleCopilot, requestedTab,
+  onUpdated, onDeleted,
+}: {
   projectId: string
   launch?: CreateProjectLaunchOptions
   taskLink?: TaskLink
   workflowRunLink?: WorkflowRunLink
   reviewLink?: ReviewLink
+  copilotOpen?: boolean
+  onToggleCopilot?: () => void
+  requestedTab?: { tab: ProjectDomainTab; seq: number }
   onUpdated: (project: Project) => void
   onDeleted?: (projectId: string) => void
 }) {
   const locale = useLocale()
   const [detail, setDetail] = useState<DetailState>({ kind: 'loading' })
   const [retry, setRetry] = useState(0)
+  const [activeTab, setActiveTab] = useState<ProjectDomainTab>(() =>
+    initialDomainTab(launch, taskLink, workflowRunLink, reviewLink),
+  )
   const referenceKey = `research.references.${projectId}`
   const manuscriptKey = `research.manuscript-selection.${projectId}`
   const [references, setReferences] = useState(() => readReferences(referenceKey))
@@ -102,6 +139,16 @@ export function ProjectDetails({ projectId, launch, taskLink, workflowRunLink, r
   const [workflowRefresh, setWorkflowRefresh] = useState(0)
   const [acceptanceDraft, setAcceptanceDraft] = useState<{ file: FileRecord; openId: number }>()
   const [taskUpdates, setTaskUpdates] = useState<Task[]>([])
+
+  useEffect(() => {
+    if (workflowRunLink) setActiveTab('workflow')
+    else if (taskLink) setActiveTab('compute')
+    else if (reviewLink) setActiveTab('overview')
+  }, [workflowRunLink, taskLink, reviewLink])
+
+  useEffect(() => {
+    if (requestedTab) setActiveTab(requestedTab.tab)
+  }, [requestedTab])
 
   const refreshWorkflow = useCallback(() => setWorkflowRefresh((version) => version + 1), [])
 
@@ -119,6 +166,7 @@ export function ProjectDetails({ projectId, launch, taskLink, workflowRunLink, r
   function reviewAppliedFile(file: FileRecord) {
     setAcceptanceDraft((current) => ({ file, openId: (current?.openId ?? 0) + 1 }))
     refreshWorkflow()
+    if (hasWorkflow) setActiveTab('workflow')
   }
 
   function addWorkspacePath(path: string) {
@@ -212,71 +260,239 @@ export function ProjectDetails({ projectId, launch, taskLink, workflowRunLink, r
     return () => controller.abort()
   }, [projectId, retry])
 
-  if (detail.kind === 'loading') return <LoadingState message={t(locale, 'details.loading')} />
+  if (detail.kind === 'loading') {
+    return (
+      <div className="project-tab-body">
+        <LoadingState message={t(locale, 'details.loading')} />
+      </div>
+    )
+  }
   if (detail.kind === 'error') {
-    return <RequestError message={detail.message} onRetry={() => {
-      setDetail({ kind: 'loading' })
-      setRetry((value) => value + 1)
-    }} />
+    return (
+      <div className="project-tab-body">
+        <RequestError message={detail.message} onRetry={() => {
+          setDetail({ kind: 'loading' })
+          setRetry((value) => value + 1)
+        }} />
+      </div>
+    )
   }
 
   const { project } = detail
+  const hasLiterature = project.templateId === 'literature_review' || project.templateId === 'paper'
+    || project.templateId === 'topic' || project.templateId === 'proposal'
+    || project.templateId === 'course_paper' || project.templateId === 'course_report'
+    || project.templateId === 'full_research' || project.templateId === 'chinese_paper'
+    || project.templateId === 'humanities_paper' || project.templateId === 'thesis'
+    || project.templateId === 'existing_materials'
+
+  const effectiveTab: ProjectDomainTab = activeTab === 'workflow' && !hasWorkflow ? 'overview' : activeTab
+  const showDockedCopilot = copilotOpen && effectiveTab !== 'conversation'
+
+  const tabs: Array<{ id: ProjectDomainTab; label: string; icon: typeof OverviewIcon; badge?: number }> = [
+    { id: 'overview', label: t(locale, 'tab.overview'), icon: OverviewIcon },
+    ...(hasWorkflow ? [{ id: 'workflow' as const, label: t(locale, 'tab.workflow'), icon: WorkflowIcon }] : []),
+    { id: 'manuscript', label: t(locale, 'tab.manuscript'), icon: ManuscriptIcon, badge: manuscriptSelections.length || undefined },
+    { id: 'materials', label: t(locale, 'tab.materials'), icon: MaterialsIcon, badge: references.length || undefined },
+    { id: 'compute', label: t(locale, 'tab.compute'), icon: LabIcon },
+    { id: 'diagrams', label: t(locale, 'tab.diagrams'), icon: DiagramIcon, badge: bundleItems.length || undefined },
+    { id: 'conversation', label: t(locale, 'tab.conversation'), icon: ChatIcon },
+    { id: 'settings', label: t(locale, 'tab.settings'), icon: SettingsIcon },
+  ]
+
+  const conversationElement = (
+    <Conversation
+      projectId={project.projectId}
+      defaultTurnMode={project.defaultTurnMode}
+      autoFocus={launch?.startMode === 'collaborate'}
+      references={references}
+      onClearReferences={clearReferences}
+      manuscriptSelections={manuscriptSelections}
+      onClearManuscriptSelections={clearManuscriptSelections}
+      onWorkflowConfirmed={refreshWorkflow}
+      taskSync={taskSync}
+    />
+  )
+
   return (
-    <div className="project-detail">
-      <h3 dir="auto">{project.displayName || project.title}</h3>
-      <dl className="project-properties">
-        {project.displayName && project.displayName !== project.title &&
-          <div><dt>{t(locale, 'details.researchTitle')}</dt><dd dir="auto">{project.title}</dd></div>}
-        <div><dt>{t(locale, 'details.template')}</dt><dd>{templates[project.templateId]}</dd></div>
-        {project.goal && <div><dt>{t(locale, 'details.goal')}</dt><dd className="turn-content" dir="auto">{project.goal}</dd></div>}
-        {project.deliverables && <div><dt>{t(locale, 'details.deliverables')}</dt><dd className="turn-content" dir="auto">{project.deliverables}</dd></div>}
-        <div><dt>{t(locale, 'details.status')}</dt><dd>{project.status === 'ARCHIVED' ? t(locale, 'details.status.archived') : <span className="ready-label">{t(locale, 'details.status.ready')}</span>}</dd></div>
-        <div><dt>{t(locale, 'details.createdAt')}</dt><dd><ProjectDate value={project.createdAt} withTime /></dd></div>
-        <div><dt>{t(locale, 'details.revision')}</dt><dd>{project.revision}</dd></div>
-      </dl>
-      {reviewLink && <ReviewNoticeDetail projectId={project.projectId} reviewLink={reviewLink} />}
-      <ProjectAdministration project={project} onUpdated={(updated) => {
-        setDetail({ kind: 'ready', project: updated })
-        onUpdated(updated)
-      }} onDeleted={onDeleted} />
-      <ProjectMemorySummary projectId={project.projectId} />
-      <ProjectEventsPanel projectId={project.projectId} />
-      <ProjectTaskQueue projectId={project.projectId} onStopped={refreshWorkflow} />
-      <MaterialPanel key={project.projectId} projectId={project.projectId} onReference={toggleReference}
-        onPdfQuote={addPdfQuote} onWordQuote={addWordQuote} references={references}
-        allowSoftwareFolder={project.templateId === 'software_registration'} bundleSelection={bundleSelection} />
-      {project.templateId === 'interactive_survey' && (
-        <QuestionnairePanel projectId={project.projectId} archived={project.status === 'ARCHIVED'} />
+    <div className="workspace-split" data-copilot-open={showDockedCopilot}>
+      <div className="workspace-primary-col">
+        {/* Project Context Banner & Horizontal Domain Tab Rail */}
+        <header className="project-banner">
+          <div className="project-banner-top">
+            <div className="project-banner-heading">
+              <h2 dir="auto">{project.displayName || project.title}</h2>
+              <span className="badge badge-primary">{templates[project.templateId]}</span>
+              {project.status === 'ARCHIVED'
+                ? <span className="badge badge-warning">{t(locale, 'details.status.archived')}</span>
+                : <span className="badge badge-success">{t(locale, 'details.status.ready')}</span>}
+            </div>
+            <div className="project-banner-meta">
+              <span>{t(locale, 'details.revision')} #{project.revision}</span>
+              <span aria-hidden="true">·</span>
+              <ProjectDate value={project.createdAt} withTime />
+            </div>
+          </div>
+
+          <div className="domain-tabbar" role="tablist" aria-label={t(locale, 'app.projectDetails')}>
+            {tabs.map((tab) => {
+              const IconComp = tab.icon
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  className="domain-tab"
+                  aria-selected={effectiveTab === tab.id}
+                  onClick={() => setActiveTab(tab.id)}
+                >
+                  <IconComp size={15} />
+                  <span>{tab.label}</span>
+                  {tab.badge ? <span className="badge badge-primary">{tab.badge}</span> : null}
+                </button>
+              )
+            })}
+          </div>
+        </header>
+
+        {/* Tabbed Domain Content (hidden preserves all in-memory drafts & state) */}
+        <div className="project-tab-body">
+          {/* 1. Overview & Memory */}
+          <div className="project-tab-panel" role="tabpanel" hidden={effectiveTab !== 'overview'}>
+            <dl className="project-properties">
+              {project.displayName && project.displayName !== project.title && (
+                <div><dt>{t(locale, 'details.researchTitle')}</dt><dd dir="auto">{project.title}</dd></div>
+              )}
+              <div><dt>{t(locale, 'details.template')}</dt><dd>{templates[project.templateId]}</dd></div>
+              {project.goal && <div><dt>{t(locale, 'details.goal')}</dt><dd className="turn-content" dir="auto">{project.goal}</dd></div>}
+              {project.deliverables && <div><dt>{t(locale, 'details.deliverables')}</dt><dd className="turn-content" dir="auto">{project.deliverables}</dd></div>}
+              <div>
+                <dt>{t(locale, 'details.status')}</dt>
+                <dd>{project.status === 'ARCHIVED' ? t(locale, 'details.status.archived') : <span className="ready-label">{t(locale, 'details.status.ready')}</span>}</dd>
+              </div>
+              <div><dt>{t(locale, 'details.createdAt')}</dt><dd><ProjectDate value={project.createdAt} withTime /></dd></div>
+              <div><dt>{t(locale, 'details.revision')}</dt><dd>{project.revision}</dd></div>
+            </dl>
+            {reviewLink && <ReviewNoticeDetail projectId={project.projectId} reviewLink={reviewLink} />}
+            <ProjectMemorySummary projectId={project.projectId} />
+            <ProjectTaskQueue projectId={project.projectId} onStopped={refreshWorkflow} />
+            <ProjectEventsPanel projectId={project.projectId} />
+          </div>
+
+          {/* 2. Automated Workflow */}
+          {hasWorkflow && (
+            <div className="project-tab-panel" role="tabpanel" hidden={effectiveTab !== 'workflow'}>
+              <WorkflowPanel
+                projectId={project.projectId}
+                templateId={templateId}
+                refreshVersion={workflowRefresh}
+                autoStart={launch?.startMode === 'start_workflow'}
+                initialContestId={launch?.contestId}
+                workflowRunLink={workflowRunLink}
+                acceptanceDraft={acceptanceDraft}
+                onClearAcceptanceDraft={(openId) => setAcceptanceDraft((current) =>
+                  current?.openId === openId ? undefined : current)}
+                onManuscriptSaved={addWorkspacePath}
+                bundleSelection={bundleSelection}
+              />
+            </div>
+          )}
+
+          {/* 3. Manuscripts & Typesetting */}
+          <div className="project-tab-panel" role="tabpanel" hidden={effectiveTab !== 'manuscript'}>
+            <WorkspacePanel
+              projectId={project.projectId}
+              publishedPaths={publishedPaths}
+              manuscriptIntake={project.templateId === 'automatic_review'}
+              manuscriptSelections={manuscriptSelections}
+              onManuscriptSelection={addManuscriptSelection}
+              pdfReferences={references.filter(isPDFEvidenceReference)}
+              bundleSelection={bundleSelection}
+            />
+          </div>
+
+          {/* 4. Materials & Literature */}
+          <div className="project-tab-panel" role="tabpanel" hidden={effectiveTab !== 'materials'}>
+            <MaterialPanel
+              key={project.projectId}
+              projectId={project.projectId}
+              onReference={toggleReference}
+              onPdfQuote={addPdfQuote}
+              onWordQuote={addWordQuote}
+              references={references}
+              allowSoftwareFolder={project.templateId === 'software_registration'}
+              bundleSelection={bundleSelection}
+            />
+            {hasLiterature && <LiteraturePanel projectId={project.projectId} />}
+          </div>
+
+          {/* 5. Lab, Compute & Survey */}
+          <div className="project-tab-panel" role="tabpanel" hidden={effectiveTab !== 'compute'}>
+            <TaskPanel projectId={project.projectId} taskLink={taskLink} sync={taskSync} onReportSaved={addWorkspacePath} />
+            <RestrictedScriptPanel projectId={project.projectId} onArtifactPublished={addWorkspacePath} />
+            {project.templateId === 'interactive_survey' && (
+              <QuestionnairePanel projectId={project.projectId} archived={project.status === 'ARCHIVED'} />
+            )}
+            <SurveyPanel projectId={project.projectId} />
+          </div>
+
+          {/* 6. Diagrams & Output Artifacts */}
+          <div className="project-tab-panel" role="tabpanel" hidden={effectiveTab !== 'diagrams'}>
+            <DiagramPanel projectId={project.projectId} />
+            <ProjectArtifacts projectId={project.projectId} bundleSelection={bundleSelection} />
+            {project.templateId === 'engineering_project' && (
+              <EngineeringPreview
+                key={`${project.projectId}:${project.status}`}
+                projectId={project.projectId}
+                archived={project.status === 'ARCHIVED'}
+              />
+            )}
+          </div>
+
+          {/* 7. Full-Width Conversation Tab (mounted when not docked in right copilot pane) */}
+          <div className="project-tab-panel" role="tabpanel" hidden={effectiveTab !== 'conversation'}>
+            {!showDockedCopilot && conversationElement}
+          </div>
+
+          {/* 8. Project Administration & Settings */}
+          <div className="project-tab-panel" role="tabpanel" hidden={effectiveTab !== 'settings'}>
+            <ProjectAdministration
+              project={project}
+              onUpdated={(updated) => {
+                setDetail({ kind: 'ready', project: updated })
+                onUpdated(updated)
+              }}
+              onDeleted={onDeleted}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Optional Right-Hand Docked AI Copilot Split Pane */}
+      {showDockedCopilot && (
+        <aside className="copilot-pane" aria-label={t(locale, 'shell.copilotTitle')}>
+          <header className="copilot-pane-header">
+            <span className="copilot-pane-title">
+              <SparkleIcon size={15} />
+              <span>{t(locale, 'shell.copilotTitle')}</span>
+            </span>
+            {onToggleCopilot && (
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label={t(locale, 'shell.copilotClose')}
+                title={t(locale, 'shell.copilotClose')}
+                onClick={onToggleCopilot}
+              >
+                <CloseIcon size={15} />
+              </button>
+            )}
+          </header>
+          <div className="copilot-pane-body">
+            {conversationElement}
+          </div>
+        </aside>
       )}
-      <SurveyPanel projectId={project.projectId} />
-      {(project.templateId === 'literature_review' || project.templateId === 'paper'
-        || project.templateId === 'topic' || project.templateId === 'proposal'
-        || project.templateId === 'course_paper' || project.templateId === 'course_report'
-        || project.templateId === 'full_research' || project.templateId === 'chinese_paper'
-        || project.templateId === 'humanities_paper' || project.templateId === 'thesis'
-        || project.templateId === 'existing_materials') && <LiteraturePanel projectId={project.projectId} />}
-      {hasWorkflow &&
-        <WorkflowPanel projectId={project.projectId} templateId={templateId} refreshVersion={workflowRefresh}
-          autoStart={launch?.startMode === 'start_workflow'} initialContestId={launch?.contestId}
-          workflowRunLink={workflowRunLink} acceptanceDraft={acceptanceDraft} onClearAcceptanceDraft={(openId) => setAcceptanceDraft((current) =>
-            current?.openId === openId ? undefined : current)}
-          onManuscriptSaved={addWorkspacePath} bundleSelection={bundleSelection} />}
-      <TaskPanel projectId={project.projectId} taskLink={taskLink} sync={taskSync} onReportSaved={addWorkspacePath} />
-      <RestrictedScriptPanel projectId={project.projectId} onArtifactPublished={addWorkspacePath} />
-      <WorkspacePanel projectId={project.projectId} publishedPaths={publishedPaths}
-        manuscriptIntake={project.templateId === 'automatic_review'} manuscriptSelections={manuscriptSelections}
-        onManuscriptSelection={addManuscriptSelection} pdfReferences={references.filter(isPDFEvidenceReference)}
-        bundleSelection={bundleSelection} />
-      <ProjectArtifacts projectId={project.projectId} bundleSelection={bundleSelection} />
-      {project.templateId === 'engineering_project' && (
-        <EngineeringPreview key={`${project.projectId}:${project.status}`} projectId={project.projectId}
-          archived={project.status === 'ARCHIVED'} />
-      )}
-      <DiagramPanel projectId={project.projectId} />
-      <Conversation projectId={project.projectId} defaultTurnMode={project.defaultTurnMode}
-        autoFocus={launch?.startMode === 'collaborate'} references={references}
-        onClearReferences={clearReferences} manuscriptSelections={manuscriptSelections}
-        onClearManuscriptSelections={clearManuscriptSelections} onWorkflowConfirmed={refreshWorkflow} taskSync={taskSync} />
     </div>
   )
 }

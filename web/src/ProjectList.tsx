@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import type { MouseEvent } from 'react'
+import { ChevronRightIcon, CloseIcon, SearchIcon } from './Icons'
 import { t, useLocale } from './i18n'
 import { LoadingState, ProjectDate, RequestError } from './ProjectDetails'
 import { errorMessage, listProjects, templates } from './projects'
@@ -116,35 +117,47 @@ export function ProjectList({ list, hidden, selectedId, hrefFor, onOpen }: Proje
   const [query, setQuery] = useState(filters.q)
   const queryId = useId()
   const queryInput = useRef<HTMLInputElement>(null)
+
   return (
     <section className="project-index" id="project-index" hidden={hidden} aria-labelledby="project-index-title">
-      <header className="panel-heading"><h2 id="project-index-title">{t(locale, 'projects.title')}</h2></header>
+      <header className="panel-heading">
+        <h2 id="project-index-title">{t(locale, 'projects.title')}</h2>
+        {status.kind === 'ready' && items.length > 0 && <span className="badge">{items.length}</span>}
+      </header>
       <div className="project-filters">
         <div role="group" aria-label={t(locale, 'projects.scopeGroup')} className="project-scope">
           {projectScopes.map(([value]) => (
-            <button key={value} className="button outline" type="button"
+            <button key={value} className="scope-btn" type="button"
               aria-pressed={filters.status === value} onClick={() => filter({ status: value })}>
               {t(locale, value === 'ARCHIVED' ? 'projects.scope.ARCHIVED' : 'projects.scope.READY')}
             </button>
           ))}
         </div>
-        <form className="field" role="search" aria-label={t(locale, 'projects.searchGroup')} onSubmit={(event) => {
+        <form className="sidebar-search-form" role="search" aria-label={t(locale, 'projects.searchGroup')} onSubmit={(event) => {
           event.preventDefault()
           const q = query.trim()
           setQuery(q)
           filter({ q })
         }}>
-          <label htmlFor={queryId}>{t(locale, 'projects.searchLabel')}</label>
-          <div className="project-search-controls">
+          <label htmlFor={queryId} className="sr-only-select">{t(locale, 'projects.searchLabel')}</label>
+          <div className="sidebar-search-box">
+            <SearchIcon size={14} className="sidebar-search-icon" />
             <input id={queryId} ref={queryInput} type="search" value={query} autoComplete="off"
+              placeholder={t(locale, 'projects.searchLabel')}
               onChange={(event) => setQuery(event.currentTarget.value)} />
-            <button className="button outline" type="submit">{t(locale, 'projects.searchSubmit')}</button>
-            {filters.q && <button className="button outline" type="button" onClick={() => {
-              setQuery('')
-              filter({ q: '' })
-              queryInput.current?.focus()
-            }}>{t(locale, 'projects.searchClear')}</button>}
+            {filters.q && (
+              <button className="icon-btn sidebar-search-clear" type="button"
+                aria-label={t(locale, 'projects.searchClear')}
+                onClick={() => {
+                  setQuery('')
+                  filter({ q: '' })
+                  queryInput.current?.focus()
+                }}>
+                <CloseIcon size={13} />
+              </button>
+            )}
           </div>
+          <button className="button outline sidebar-search-submit" type="submit">{t(locale, 'projects.searchSubmit')}</button>
         </form>
       </div>
       {items.length > 0 && (
@@ -160,12 +173,12 @@ export function ProjectList({ list, hidden, selectedId, hrefFor, onOpen }: Proje
                 <span className="project-row-title" dir="auto">{project.displayName || project.title}</span>
                 <span className="project-row-meta">
                   {project.displayName && project.displayName !== project.title && (
-                    <span className="project-row-research-title">题目：<bdi>{project.title}</bdi></span>
+                    <span className="project-row-research-title"><bdi>{project.title}</bdi></span>
                   )}
                   <span>{templates[project.templateId]}</span>
                   <ProjectDate value={project.createdAt} />
                 </span>
-                <span className="project-arrow" aria-hidden="true">→</span>
+                <span className="project-arrow" aria-hidden="true"><ChevronRightIcon size={14} /></span>
               </a>
             </li>
           ))}
@@ -182,7 +195,7 @@ export function ProjectList({ list, hidden, selectedId, hrefFor, onOpen }: Proje
       )}
       {nextCursor && status.kind === 'ready' && (
         <div className="pagination">
-          <button type="button" className="button outline" onClick={loadMore}>{t(locale, 'projects.loadMore')}</button>
+          <button type="button" className="button outline sidebar-create-btn" onClick={loadMore}>{t(locale, 'projects.loadMore')}</button>
         </div>
       )}
     </section>
