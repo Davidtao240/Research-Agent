@@ -19,6 +19,10 @@ function WorkDetails({ work }: { work: Work }) {
     {publication && <p className="literature-note" dir="auto">{publication}</p>}
     <a className="literature-link" href={doiUrl(work.doi)} target="_blank" rel="noopener noreferrer"
       aria-label={`打开 DOI ${work.doi}（新窗口）`}><bdi>{work.doi}</bdi></a>
+    {work.openAccessUrl && /^https:\/\//i.test(work.openAccessUrl) && (
+      <a className="literature-link" href={work.openAccessUrl} target="_blank" rel="noopener noreferrer"
+        aria-label={`打开开放获取原文 ${work.doi}（新窗口）`}>开放获取原文</a>
+    )}
     {work.abstract && <details>
       <summary>摘要</summary>
       <p dir="auto">{work.abstract}</p>

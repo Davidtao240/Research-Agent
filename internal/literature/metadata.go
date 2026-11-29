@@ -12,14 +12,15 @@ import (
 // Work contains deposited Crossref metadata. Missing optional fields are
 // omitted from JSON. URL is the DOI resolver URL formed from the DOI.
 type Work struct {
-	DOI      string   `json:"doi"`
-	Title    string   `json:"title,omitempty"`
-	Journal  string   `json:"journal,omitempty"`
-	Year     int      `json:"year,omitempty"`
-	Language string   `json:"language,omitempty"`
-	Authors  []string `json:"authors,omitempty"`
-	Abstract string   `json:"abstract,omitempty"`
-	URL      string   `json:"url"`
+	DOI           string   `json:"doi"`
+	Title         string   `json:"title,omitempty"`
+	Journal       string   `json:"journal,omitempty"`
+	Year          int      `json:"year,omitempty"`
+	Language      string   `json:"language,omitempty"`
+	Authors       []string `json:"authors,omitempty"`
+	Abstract      string   `json:"abstract,omitempty"`
+	URL           string   `json:"url,omitempty"`
+	OpenAccessURL string   `json:"openAccessUrl,omitempty"`
 }
 
 const (
@@ -77,17 +78,24 @@ type crossrefDate struct {
 	Parts [][]int `json:"date-parts"`
 }
 
+type crossrefLink struct {
+	URL                 string `json:"URL"`
+	ContentType         string `json:"content-type"`
+	IntendedApplication string `json:"intended-application"`
+}
+
 type crossrefWork struct {
-	DOI             string       `json:"DOI"`
-	Title           []string     `json:"title"`
-	Journal         []string     `json:"container-title"`
-	Language        string       `json:"language"`
-	Abstract        string       `json:"abstract"`
-	Published       crossrefDate `json:"published"`
-	Issued          crossrefDate `json:"issued"`
-	PublishedPrint  crossrefDate `json:"published-print"`
-	PublishedOnline crossrefDate `json:"published-online"`
-	Posted          crossrefDate `json:"posted"`
+	DOI             string         `json:"DOI"`
+	Title           []string       `json:"title"`
+	Journal         []string       `json:"container-title"`
+	Language        string         `json:"language"`
+	Abstract        string         `json:"abstract"`
+	Links           []crossrefLink `json:"link"`
+	Published       crossrefDate   `json:"published"`
+	Issued          crossrefDate   `json:"issued"`
+	PublishedPrint  crossrefDate   `json:"published-print"`
+	PublishedOnline crossrefDate   `json:"published-online"`
+	Posted          crossrefDate   `json:"posted"`
 	Authors         []struct {
 		Given  string `json:"given"`
 		Family string `json:"family"`
@@ -95,15 +103,51 @@ type crossrefWork struct {
 	} `json:"author"`
 }
 
+func safeExternalHTTPSURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || len(raw) > maxDOIBytes || !utf8.ValidString(raw) {
+		return ""
+	}
+	for _, r := range raw {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return ""
+		}
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.Host == "" || parsed.User != nil {
+		return ""
+	}
+	return parsed.String()
+}
+
+func selectOpenAccessURL(links []crossrefLink) string {
+	fallback := ""
+	for _, link := range links {
+		cleaned := safeExternalHTTPSURL(link.URL)
+		if cleaned == "" {
+			continue
+		}
+		ct := strings.ToLower(strings.TrimSpace(link.ContentType))
+		if strings.Contains(ct, "pdf") {
+			return cleaned
+		}
+		if fallback == "" && (ct == "" || ct == "unspecified" || strings.Contains(ct, "html")) {
+			fallback = cleaned
+		}
+	}
+	return fallback
+}
+
 func (record crossrefWork) work(doi string) Work {
 	resolver := url.URL{Scheme: "https", Host: "doi.org", Path: "/" + doi}
 	work := Work{
-		DOI:      doi,
-		Title:    firstText(record.Title),
-		Journal:  firstText(record.Journal),
-		Language: plainText(record.Language, maxLanguageRunes),
-		Abstract: plainText(record.Abstract, maxAbstractRunes),
-		URL:      resolver.String(),
+		DOI:           doi,
+		Title:         firstText(record.Title),
+		Journal:       firstText(record.Journal),
+		Language:      plainText(record.Language, maxLanguageRunes),
+		Abstract:      plainText(record.Abstract, maxAbstractRunes),
+		URL:           resolver.String(),
+		OpenAccessURL: selectOpenAccessURL(record.Links),
 	}
 	for _, date := range []crossrefDate{record.Published, record.Issued, record.PublishedPrint, record.PublishedOnline, record.Posted} {
 		if len(date.Parts) > 0 && len(date.Parts[0]) > 0 && date.Parts[0][0] > 0 && date.Parts[0][0] <= 9999 {

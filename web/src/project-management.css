@@ -202,3 +202,39 @@
   background: rgba(180, 35, 24, 0.12);
   color: var(--danger, #b42318);
 }
+
+.project-memory-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--background);
+}
+
+.project-memory-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.875rem;
+}
+
+.project-memory-table th,
+.project-memory-table td {
+  padding: 0.5rem 0.625rem;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+
+.project-memory-table tr:last-child td {
+  border-bottom: none;
+}
+
+.project-memory-table th {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.project-memory-path {
+  display: inline-block;
+  max-width: 14rem;
+  overflow-wrap: anywhere;
+}
