@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -35,7 +36,7 @@ type workspaceComponentReport struct {
 	Components []workspaceComponent `json:"components"`
 }
 
-func registerWorkspaceComponents(mux *http.ServeMux, assets fs.FS, python, font, latexBin, scriptPython string) {
+func registerWorkspaceComponents(mux *http.ServeMux, assets fs.FS, python, font, latexBin, scriptPython, docxRenderer string) {
 	var checks sync.Mutex
 	mux.HandleFunc("POST "+workspaceComponentCheckPath, func(w http.ResponseWriter, r *http.Request) {
 		if !checks.TryLock() {
@@ -51,14 +52,15 @@ func registerWorkspaceComponents(mux *http.ServeMux, assets fs.FS, python, font,
 		softwarePDF := probeSoftwarePDF(ctx, font)
 		latex := probeLatexCompiler(ctx, latexBin)
 		script := probeScriptPython(ctx, scriptPython)
+		docxPages := probeDocxRenderer(ctx, docxRenderer)
 		if r.Context().Err() != nil {
 			return
 		}
 		slog.Debug("workspace components checked", "elapsed_ms", time.Since(start).Milliseconds(),
 			"pdf_preview", pdf.Status, "word_export", word.Status, "software_pdf", softwarePDF.Status,
-			"latex_compiler", latex.Status, "script_python", script.Status)
+			"latex_compiler", latex.Status, "script_python", script.Status, "docx_render_pages", docxPages.Status)
 		writeJSON(w, http.StatusOK, workspaceComponentReport{
-			Components: []workspaceComponent{pdf, word, softwarePDF, latex, script},
+			Components: []workspaceComponent{pdf, word, softwarePDF, latex, script, docxPages},
 		})
 	})
 	mux.HandleFunc(workspaceComponentCheckPath, methodNotAllowed("POST"))
@@ -260,5 +262,51 @@ func probeScriptPython(ctx context.Context, scriptPython string) workspaceCompon
 	result.Status = "ready"
 	result.Version = version
 	result.Message = "已检测到可用的受限脚本 Python 解释器。"
+	return result
+}
+
+func probeDocxRenderer(ctx context.Context, docxRenderer string) workspaceComponent {
+	result := workspaceComponent{
+		ID:      "docx.render.pages",
+		Status:  "unconfigured",
+		Message: "请设置 RESEARCH_DOCX_RENDERER（支持 LibreOffice soffice、wps-com 或自定义转换脚本），用于 DOCX 真分页渲染与页数核对。",
+	}
+	mode := detectDocxRendererMode(docxRenderer)
+	if mode == "" {
+		return result
+	}
+	if mode == "wps-com" {
+		if runtime.GOOS != "windows" {
+			result.Status = "unavailable"
+			result.Message = "wps-com 真分页渲染仅支持 Windows 环境。"
+			return result
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(probeCtx, "powershell", "-NoProfile", "-NonInteractive", "-Command",
+			`if (Test-Path 'Registry::HKEY_CLASSES_ROOT\KWPS.Application') { 'wps-com' } elseif (Test-Path 'Registry::HKEY_CLASSES_ROOT\Word.Application') { 'word-com' } else { exit 1 }`)
+		out, err := cmd.Output()
+		if err != nil {
+			result.Status = "unavailable"
+			result.Message = "未检测到可用的 WPS/Word COM 组件，请确认本机已安装 WPS 或 Office。"
+			return result
+		}
+		result.Status = "ready"
+		result.Version = strings.TrimSpace(string(out))
+		result.Message = "已检测到可用的本机 Office/WPS COM 真分页渲染组件。"
+		return result
+	}
+	version, err := probeExecutableVersion(ctx, docxRenderer)
+	if err != nil {
+		result.Status = "unavailable"
+		result.Message = "无法运行配置的 DOCX 真分页渲染器，请检查可执行文件路径与权限。"
+		if errors.Is(err, context.DeadlineExceeded) {
+			result.Message = "DOCX 真分页渲染器检测超时，请检查配置。"
+		}
+		return result
+	}
+	result.Status = "ready"
+	result.Version = version
+	result.Message = "已检测到可用的 DOCX 真分页渲染器，支持真实分页预览与页数核对。"
 	return result
 }

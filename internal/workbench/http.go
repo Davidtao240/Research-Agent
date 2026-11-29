@@ -44,6 +44,7 @@ type HandlerConfig struct {
 	ScriptPython                string
 	SoftwarePDFFont             string
 	LatexBin                    string
+	DocxRenderer                string
 	literature                  literatureSource
 }
 
@@ -92,10 +93,12 @@ func NewHandler(store *Store, webFS fs.FS, config HandlerConfig) http.Handler {
 	scriptPython := strings.TrimSpace(config.ScriptPython)
 	softwarePDFFont := strings.TrimSpace(config.SoftwarePDFFont)
 	latexBin := strings.TrimSpace(config.LatexBin)
+	docxRenderer := strings.TrimSpace(config.DocxRenderer)
 	scriptRuns{store: store, python: scriptPython}.register(mux)
 	workflows{store: store, model: config.Model, models: flowModels,
 		softwarePDFFont: softwarePDFFont, wordPython: wordPython}.register(mux)
 	store.registerMaterials(mux)
+	store.registerDocxPagination(mux, docxRenderer)
 	imageReviews{store: store, model: config.Model, role: visionModel}.register(mux)
 	imageGenerations{store: store, model: config.Model, role: generationRole}.register(mux)
 	store.registerWorkspace(mux, softwarePDFFont)
@@ -107,7 +110,7 @@ func NewHandler(store *Store, webFS fs.FS, config HandlerConfig) http.Handler {
 	mux.HandleFunc("/api/v1/workspace-storage", methodNotAllowed("GET, HEAD"))
 	mux.HandleFunc("POST /api/v1/workspace-cache/clear", store.handleWorkspaceCacheClear)
 	mux.HandleFunc("/api/v1/workspace-cache/clear", methodNotAllowed("POST"))
-	registerWorkspaceComponents(mux, webFS, wordPython, softwarePDFFont, latexBin, scriptPython)
+	registerWorkspaceComponents(mux, webFS, wordPython, softwarePDFFont, latexBin, scriptPython, docxRenderer)
 	store.registerWord(mux, wordPython)
 	store.registerLatex(mux, latexBin)
 	store.registerPaperCheck(mux)

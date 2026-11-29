@@ -105,6 +105,7 @@ func run(address, dataDir, webDir string) error {
 		ScriptPython:                os.Getenv("RESEARCH_SCRIPT_PYTHON"),
 		SoftwarePDFFont:             os.Getenv("RESEARCH_PDF_FONT"),
 		LatexBin:                    os.Getenv("RESEARCH_LATEX_BIN"),
+		DocxRenderer:                os.Getenv("RESEARCH_DOCX_RENDERER"),
 	})
 	if err := store.ResumeQueuedTasks(context.Background(), model); err != nil {
 		return err
