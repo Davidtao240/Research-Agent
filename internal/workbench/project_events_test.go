@@ -170,6 +170,8 @@ func TestProjectEventsSnapshotCursorSSEIsolationAndBackup(t *testing.T) {
 
 	scanner := bufio.NewScanner(sseResp.Body)
 	var sawSnapshot bool
+	var snapshotLatestSeq int64
+	seenSeqs := make(map[int64]bool)
 	var streamedKinds []string
 	var lastStreamedSeq int64
 	var currentEvent string
@@ -187,14 +189,22 @@ func TestProjectEventsSnapshotCursorSSEIsolationAndBackup(t *testing.T) {
 				if err := json.Unmarshal([]byte(data), &snap); err != nil || len(snap.Items) != 2 {
 					t.Fatalf("invalid SSE snapshot frame: %s (%v)", data, err)
 				}
+				snapshotLatestSeq = snap.LatestSeq
+				for _, item := range snap.Items {
+					seenSeqs[item.Seq] = true
+				}
 			} else {
 				var ev ProjectEvent
 				if err := json.Unmarshal([]byte(data), &ev); err != nil {
 					t.Fatalf("invalid SSE event frame: %s (%v)", data, err)
 				}
-				if ev.Seq <= lastStreamedSeq {
-					t.Fatalf("non-monotonic SSE seq: prev=%d cur=%d", lastStreamedSeq, ev.Seq)
+				if seenSeqs[ev.Seq] {
+					t.Fatalf("duplicate SSE event already delivered in snapshot: seq=%d kind=%s", ev.Seq, ev.Kind)
 				}
+				if ev.Seq <= snapshotLatestSeq || ev.Seq <= lastStreamedSeq {
+					t.Fatalf("non-monotonic SSE seq: snapshotLatest=%d prev=%d cur=%d", snapshotLatestSeq, lastStreamedSeq, ev.Seq)
+				}
+				seenSeqs[ev.Seq] = true
 				lastStreamedSeq = ev.Seq
 				streamedKinds = append(streamedKinds, ev.Kind)
 				if ev.Kind == projectEventFileSaved {
@@ -206,8 +216,8 @@ func TestProjectEventsSnapshotCursorSSEIsolationAndBackup(t *testing.T) {
 		}
 	}
 	doc2 := <-doc2Ch
-	if !sawSnapshot || len(streamedKinds) < 3 || streamedKinds[len(streamedKinds)-1] != projectEventFileSaved {
-		t.Fatalf("unexpected SSE stream events: sawSnapshot=%v kinds=%v doc2=%s", sawSnapshot, streamedKinds, doc2.VersionID)
+	if !sawSnapshot || len(streamedKinds) != 1 || streamedKinds[0] != projectEventFileSaved {
+		t.Fatalf("unexpected SSE stream events (expected 0 snapshot duplicates + 1 live file.saved): sawSnapshot=%v kinds=%v doc2=%s", sawSnapshot, streamedKinds, doc2.VersionID)
 	}
 
 	// 4. Backup & restore at v67 preserves project events, and deleting project cleans them up
@@ -276,5 +286,205 @@ func TestProjectEventsSnapshotCursorSSEIsolationAndBackup(t *testing.T) {
 	upSnap, err := upgraded.readProjectEventsSnapshot(ctx, "p-v66", 0, 50)
 	if err != nil || len(upSnap.Items) != 1 || upSnap.Items[0].Kind != projectEventFileSaved {
 		t.Fatalf("upgraded v66->v67 failed to record project events: %+v (%v)", upSnap, err)
+	}
+}
+
+func TestProjectEventsSSEReconnectAndRestartInterruption(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	store, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	project, _, err := store.createProject(ctx, createProjectInput{
+		RequestID:  "ev-reconnect-proj",
+		Title:      "断线续读与重启中断事件测试",
+		TemplateID: "experiment",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Emit two initial events before first SSE connection.
+	doc1, err := store.saveWorkspaceDocument(ctx, project.ProjectID, "notes/a.md", "", "# v1\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc2, err := store.saveWorkspaceDocument(ctx, project.ProjectID, "notes/b.md", "", "# v1\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	handler := NewHandler(store, nil, HandlerConfig{})
+	server := httptest.NewServer(handler)
+	defer server.Close()
+
+	// 1. First SSE connection from cursor 0 receives snapshot (2 items) + 1 live incremental event, zero duplicates.
+	readSSEUntil := func(lastEventID string, wantLive int, trigger func()) (ProjectEventsSnapshot, []ProjectEvent) {
+		t.Helper()
+		sseCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(sseCtx, http.MethodGet,
+			server.URL+projectsPath+"/"+project.ProjectID+"/events", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Accept", "text/event-stream")
+		if lastEventID != "" {
+			req.Header.Set("Last-Event-ID", lastEventID)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("SSE status %d", resp.StatusCode)
+		}
+		if trigger != nil {
+			go func() {
+				time.Sleep(120 * time.Millisecond)
+				trigger()
+			}()
+		}
+
+		scanner := bufio.NewScanner(resp.Body)
+		var snap ProjectEventsSnapshot
+		var gotSnap bool
+		var live []ProjectEvent
+		seen := make(map[int64]bool)
+		var currentEvent string
+		for scanner.Scan() {
+			line := scanner.Text()
+			if strings.HasPrefix(line, "event: ") {
+				currentEvent = strings.TrimPrefix(line, "event: ")
+				continue
+			}
+			if !strings.HasPrefix(line, "data: ") {
+				continue
+			}
+			data := strings.TrimPrefix(line, "data: ")
+			if currentEvent == "snapshot" {
+				if err := json.Unmarshal([]byte(data), &snap); err != nil {
+					t.Fatalf("unmarshal snapshot: %v", err)
+				}
+				gotSnap = true
+				for _, item := range snap.Items {
+					if seen[item.Seq] {
+						t.Fatalf("duplicate seq in snapshot: %d", item.Seq)
+					}
+					seen[item.Seq] = true
+				}
+				if wantLive == 0 {
+					cancel()
+					break
+				}
+			} else {
+				var ev ProjectEvent
+				if err := json.Unmarshal([]byte(data), &ev); err != nil {
+					t.Fatalf("unmarshal event: %v", err)
+				}
+				if seen[ev.Seq] {
+					t.Fatalf("duplicate seq across snapshot/live SSE: %d", ev.Seq)
+				}
+				seen[ev.Seq] = true
+				live = append(live, ev)
+				if len(live) >= wantLive {
+					cancel()
+					break
+				}
+			}
+			currentEvent = ""
+		}
+		if !gotSnap {
+			t.Fatalf("expected snapshot frame")
+		}
+		return snap, live
+	}
+
+	snap1, live1 := readSSEUntil("", 1, func() {
+		_, _ = store.saveWorkspaceDocument(ctx, project.ProjectID, doc1.Path, doc1.SHA256, "# v2\n")
+	})
+	if len(snap1.Items) != 2 || len(live1) != 1 || live1[0].Seq <= snap1.LatestSeq {
+		t.Fatalf("unexpected first SSE pass: snap=%+v live=%+v", snap1, live1)
+	}
+	disconnectSeq := live1[0].Seq
+
+	// 2. While disconnected, emit another event, then reconnect with Last-Event-ID.
+	if _, err := store.saveWorkspaceDocument(ctx, project.ProjectID, doc2.Path, doc2.SHA256, "# v2\n"); err != nil {
+		t.Fatal(err)
+	}
+	snap2, live2 := readSSEUntil(fmt.Sprintf("%d", disconnectSeq), 1, func() {
+		_, _ = store.saveWorkspaceDocument(ctx, project.ProjectID, "notes/c.md", "", "# v1\n")
+	})
+	if len(snap2.Items) != 1 || snap2.Items[0].Seq != disconnectSeq+1 {
+		t.Fatalf("Last-Event-ID reconnect expected 1 missed event at seq %d, got %+v", disconnectSeq+1, snap2)
+	}
+	if len(live2) != 1 || live2[0].Seq != snap2.LatestSeq+1 {
+		t.Fatalf("Last-Event-ID reconnect expected 1 live event at seq %d, got %+v", snap2.LatestSeq+1, live2)
+	}
+	preRestartSeq := live2[0].Seq
+
+	// 3. Seed in-flight turn, task, workflow_run, and script_run, then close & reopen Store (server restart).
+	now := time.Now().UTC().Format(createdAtLayout)
+	storeClosed := false
+	t.Cleanup(func() {
+		if !storeClosed {
+			_ = store.Close()
+		}
+	})
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO turns (turn_id, project_id, request_id, user_text, answer, status, message, created_at)
+		VALUES ('turn-inflight', ?, 'req-turn-inflight', 'hi', '', 'RUNNING', '', ?)`, project.ProjectID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO tasks (task_id, project_id, instruction, revision, status, created_at)
+		VALUES ('task-inflight', ?, '运行中任务', 1, 'RUNNING', ?)`, project.ProjectID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO workflow_runs (run_id, project_id, workflow_key, status, step_no, checkpoints, revision, created_at)
+		VALUES ('wf-inflight', ?, 'experiment', 'RUNNING', 0, 1, 1, ?)`, project.ProjectID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO script_runs (run_id, project_id, request_id, script_version_id, script_path, script_sha256, timeout_seconds, status, phase, created_at)
+		VALUES ('scr-inflight', ?, 'req-scr-inflight', 'ver-scr-1', 'scripts/run.py', 'abc123', 10, 'RUNNING', 'running', ?)`, project.ProjectID, now); err != nil {
+		t.Fatal(err)
+	}
+	storeClosed = true
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Close()
+
+	afterRestart, err := restarted.readProjectEventsSnapshot(ctx, project.ProjectID, preRestartSeq, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantKinds := map[string]bool{
+		projectEventTurnUpdated:   false,
+		projectEventTaskUpdated:   false,
+		projectEventWorkflowStep:  false,
+		projectEventScriptUpdated: false,
+	}
+	for _, item := range afterRestart.Items {
+		var payload map[string]any
+		if err := json.Unmarshal(item.Payload, &payload); err != nil {
+			t.Fatalf("unmarshal restart event payload: %v", err)
+		}
+		if payload["status"] == "INTERRUPTED" && payload["reason"] == "server_restart" {
+			if _, ok := wantKinds[item.Kind]; ok {
+				wantKinds[item.Kind] = true
+			}
+		}
+	}
+	for kind, found := range wantKinds {
+		if !found {
+			t.Fatalf("missing server_restart INTERRUPTED event for %s; got events: %+v", kind, afterRestart.Items)
+		}
 	}
 }

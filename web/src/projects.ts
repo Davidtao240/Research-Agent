@@ -536,6 +536,180 @@ export function getProjectEvents(projectId: string, afterSeq: number, limit: num
   return request(`${projectPath(projectId)}/events?${params}`, isProjectEventsSnapshot, { signal, cache: 'no-store' })
 }
 
+export type ProjectEventsConnectionState = 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'error'
+
+export function projectEventsStreamPath(projectId: string, afterSeq: number, limit = 100) {
+  const params = new URLSearchParams({
+    after: String(Math.max(0, Math.floor(afterSeq))),
+    limit: String(limit),
+  })
+  return `${projectPath(projectId)}/events?${params}`
+}
+
+export interface SubscribeProjectEventsOptions {
+  projectId: string
+  afterSeq: number
+  limit?: number
+  signal: AbortSignal
+  onStateChange?: (state: ProjectEventsConnectionState, error?: string) => void
+  onSnapshot: (snapshot: ProjectEventsSnapshot) => void
+  onEvent: (event: ProjectEvent) => void
+}
+
+function waitAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false)
+  return new Promise((resolve) => {
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve(true)
+    }, ms)
+    const onAbort = () => {
+      window.clearTimeout(timer)
+      resolve(false)
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+export function subscribeProjectEvents({
+  projectId,
+  afterSeq,
+  limit = 100,
+  signal,
+  onStateChange,
+  onSnapshot,
+  onEvent,
+}: SubscribeProjectEventsOptions): void {
+  let cursor = Math.max(0, Math.floor(afterSeq))
+  let retryAttempt = 0
+
+  const run = async () => {
+    while (!signal.aborted) {
+      onStateChange?.(retryAttempt === 0 ? 'connecting' : 'reconnecting')
+      try {
+        const headers = new Headers({ Accept: 'text/event-stream' })
+        if (cursor > 0) headers.set('Last-Event-ID', String(cursor))
+        const response = await fetch(projectEventsStreamPath(projectId, cursor, limit), {
+          headers,
+          cache: 'no-store',
+          mode: 'same-origin',
+          signal,
+        })
+        if (!response.ok) {
+          const body: unknown = await response.json().catch(() => null)
+          const errObj = isRecord(body) && isRecord(body.error) ? body.error : undefined
+          const msg = typeof errObj?.message === 'string' && errObj.message.trim()
+            ? errObj.message
+            : `项目事件流返回错误（HTTP ${response.status}）。`
+          if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) {
+            onStateChange?.('error', msg)
+            return
+          }
+          throw new ProjectApiError(msg, response.status)
+        }
+        if (!response.body) {
+          throw new ProjectApiError('浏览器不支持读取实时事件流。', 0)
+        }
+
+        retryAttempt = 0
+        onStateChange?.('connected')
+
+        const reader = response.body.getReader()
+        const decoder = new TextDecoder()
+        let buffer = ''
+        let currentEvent = ''
+        let currentId = ''
+        let dataLines: string[] = []
+
+        const dispatchFrame = () => {
+          if (dataLines.length === 0) {
+            currentEvent = ''
+            currentId = ''
+            return
+          }
+          const rawData = dataLines.join('\n')
+          const eventName = currentEvent
+          const frameId = currentId
+          currentEvent = ''
+          currentId = ''
+          dataLines = []
+
+          if (frameId) {
+            const parsedId = Number(frameId)
+            if (isNonNegativeInt(parsedId) && parsedId > cursor) {
+              cursor = parsedId
+            }
+          }
+          let parsed: unknown
+          try {
+            parsed = JSON.parse(rawData)
+          } catch {
+            return
+          }
+          if (eventName === 'snapshot') {
+            if (isProjectEventsSnapshot(parsed)) {
+              if (parsed.latestSeq > cursor) cursor = parsed.latestSeq
+              for (const item of parsed.items) {
+                if (item.seq > cursor) cursor = item.seq
+              }
+              onSnapshot(parsed)
+            }
+            return
+          }
+          if (isProjectEvent(parsed)) {
+            if (parsed.seq > cursor) cursor = parsed.seq
+            onEvent(parsed)
+          }
+        }
+
+        while (!signal.aborted) {
+          const { value, done } = await reader.read()
+          if (done) break
+          buffer += decoder.decode(value, { stream: true })
+          let newlineIndex = buffer.indexOf('\n')
+          while (newlineIndex !== -1) {
+            const rawLine = buffer.slice(0, newlineIndex)
+            buffer = buffer.slice(newlineIndex + 1)
+            const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
+            if (line === '') {
+              dispatchFrame()
+            } else if (!line.startsWith(':')) {
+              const colonIndex = line.indexOf(':')
+              const field = colonIndex === -1 ? line : line.slice(0, colonIndex)
+              let fieldValue = colonIndex === -1 ? '' : line.slice(colonIndex + 1)
+              if (fieldValue.startsWith(' ')) fieldValue = fieldValue.slice(1)
+              if (field === 'event') currentEvent = fieldValue
+              else if (field === 'id') currentId = fieldValue
+              else if (field === 'data') dataLines.push(fieldValue)
+            }
+            newlineIndex = buffer.indexOf('\n')
+          }
+        }
+        if (buffer.length > 0 && !signal.aborted) {
+          dispatchFrame()
+        }
+        if (signal.aborted) return
+      } catch (cause: unknown) {
+        if (signal.aborted) return
+        retryAttempt += 1
+        const delayMs = Math.min(10_000, 1000 * Math.pow(2, Math.min(retryAttempt - 1, 3)))
+        onStateChange?.('reconnecting', errorMessage(cause))
+        const shouldContinue = await waitAbortable(delayMs, signal)
+        if (!shouldContinue) return
+        continue
+      }
+
+      retryAttempt += 1
+      const delayMs = Math.min(10_000, 1000 * Math.pow(2, Math.min(retryAttempt - 1, 3)))
+      onStateChange?.('reconnecting')
+      const shouldContinue = await waitAbortable(delayMs, signal)
+      if (!shouldContinue) return
+    }
+  }
+
+  void run()
+}
+
 export function errorMessage(error: unknown): string {
   return error instanceof ProjectApiError ? error.message : '操作未完成，请重试。'
 }

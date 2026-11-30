@@ -785,8 +785,46 @@ func finishWorkflowStep(ctx context.Context, tx *sql.Tx, projectID string, task 
 }
 
 func recoverInterruptedWorkflows(tx *sql.Tx) error {
-	_, err := tx.Exec(`UPDATE workflow_runs SET revision = revision + 1,
+	rows, err := tx.Query(`UPDATE workflow_runs SET revision = revision + 1,
 		status = CASE status WHEN 'PAUSING' THEN 'PAUSED' WHEN 'CANCELLING' THEN 'CANCELLED' ELSE 'INTERRUPTED' END
-		WHERE status IN ('RUNNING', 'PAUSING', 'CANCELLING')`)
-	return err
+		WHERE status IN ('RUNNING', 'PAUSING', 'CANCELLING')
+		RETURNING project_id, run_id, workflow_key, status`)
+	if err != nil {
+		return err
+	}
+	type interruptedWorkflow struct {
+		projectID   string
+		runID       string
+		workflowKey string
+		status      string
+	}
+	var recovered []interruptedWorkflow
+	for rows.Next() {
+		var item interruptedWorkflow
+		if err := rows.Scan(&item.projectID, &item.runID, &item.workflowKey, &item.status); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		recovered = append(recovered, item)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, item := range recovered {
+		if err := appendProjectEvent(context.Background(), tx, item.projectID, projectEventWorkflowStep, item.runID,
+			fmt.Sprintf("服务重启导致工作流状态更新为 %s", item.status), map[string]any{
+				"runId":          item.runID,
+				"workflowKey":    item.workflowKey,
+				"status":         item.status,
+				"workflowStatus": item.status,
+				"reason":         "server_restart",
+			}); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -120,7 +120,7 @@ const taskEditSchema = `
 `
 
 func recoverInterruptedTasks(tx *sql.Tx) error {
-	_, err := tx.Exec(`UPDATE tasks SET revision = revision + 1,
+	rows, err := tx.Query(`UPDATE tasks SET revision = revision + 1,
 		status = CASE WHEN status = 'CANCELLING' THEN 'CANCELLED' ELSE 'INTERRUPTED' END,
 		message = CASE
 			WHEN status = 'CANCELLING' THEN ''
@@ -135,8 +135,72 @@ func recoverInterruptedTasks(tx *sql.Tx) error {
 			WHEN kind = 'image-generation' THEN '服务重启时未保存生图结果。模型服务可能已经处理该请求。'
 			ELSE '服务重启中断了已确认的任务，可以提议一项新任务。'
 		END
-		WHERE status IN ('RUNNING', 'CANCELLING') OR (status = 'QUEUED' AND kind = '' AND ` + standaloneTask + `)`)
-	return err
+		WHERE status IN ('RUNNING', 'CANCELLING') OR (status = 'QUEUED' AND kind = '' AND ` + standaloneTask + `)
+		RETURNING project_id, task_id, status, kind, COALESCE(workflow_run_id, ''), COALESCE(review_version_id, ''), automatic_review`)
+	if err != nil {
+		return err
+	}
+	type interruptedTask struct {
+		projectID       string
+		taskID          string
+		status          string
+		kind            string
+		workflowRunID   string
+		reviewVersionID string
+		automaticReview bool
+	}
+	var recovered []interruptedTask
+	for rows.Next() {
+		var item interruptedTask
+		if err := rows.Scan(&item.projectID, &item.taskID, &item.status, &item.kind, &item.workflowRunID, &item.reviewVersionID, &item.automaticReview); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		recovered = append(recovered, item)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, item := range recovered {
+		switch {
+		case item.reviewVersionID != "":
+			if err := appendProjectEvent(context.Background(), tx, item.projectID, projectEventReviewUpdated, item.taskID,
+				fmt.Sprintf("服务重启导致模拟评审状态更新为 %s", item.status), map[string]any{
+					"reviewId":   item.taskID,
+					"reviewType": "manuscript_review",
+					"versionId":  item.reviewVersionID,
+					"status":     item.status,
+					"reason":     "server_restart",
+				}); err != nil {
+				return err
+			}
+		case item.automaticReview:
+			if err := appendProjectEvent(context.Background(), tx, item.projectID, projectEventReviewUpdated, item.taskID,
+				fmt.Sprintf("服务重启导致多轮审稿状态更新为 %s", item.status), map[string]any{
+					"reviewId":   item.taskID,
+					"reviewType": "automatic_review",
+					"status":     item.status,
+					"reason":     "server_restart",
+				}); err != nil {
+				return err
+			}
+		case item.workflowRunID == "":
+			if err := appendProjectEvent(context.Background(), tx, item.projectID, projectEventTaskUpdated, item.taskID,
+				fmt.Sprintf("服务重启导致任务状态更新为 %s", item.status), map[string]any{
+					"taskId": item.taskID,
+					"status": item.status,
+					"kind":   item.kind,
+					"reason": "server_restart",
+				}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func scanTask(row interface{ Scan(...any) error }) (Task, error) {
@@ -484,7 +548,11 @@ func (s *Store) finishTask(ctx context.Context, projectID string, task Task, sta
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.notifyWebPushAfterTaskFinish(ctx, projectID, task, status)
+	return nil
 }
 
 type taskArtifact struct {

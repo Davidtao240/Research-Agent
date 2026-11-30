@@ -1,14 +1,23 @@
-import { useCallback, useEffect, useId, useState } from 'react'
-import { errorMessage, getProjectEvents } from './projects'
-import type { ProjectEvent } from './projects'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { errorMessage, getProjectEvents, subscribeProjectEvents } from './projects'
+import type { ProjectEvent, ProjectEventsConnectionState } from './projects'
 
 const eventKindLabels: Record<string, string> = {
   'file.saved': '文件保存',
+  'turn.updated': '对话回复',
   'task.updated': '任务更新',
   'workflow.step': '工作流步骤',
   'workflow.checkpoint': '工作流检查点',
   'review.updated': '评审/审稿',
   'script.updated': '受限脚本',
+}
+
+const connectionStateLabels: Record<ProjectEventsConnectionState, string> = {
+  idle: '未订阅',
+  connecting: '正在连接事件流…',
+  connected: '实时自动续读中',
+  reconnecting: '断线自动重连中…',
+  error: '事件流连接异常',
 }
 
 const dateTimeFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium' })
@@ -40,6 +49,9 @@ export function ProjectEventsPanel({ projectId }: { projectId: string }) {
   const [items, setItems] = useState<ProjectEvent[]>([])
   const [latestSeq, setLatestSeq] = useState(0)
   const [loaded, setLoaded] = useState(false)
+  const [connectionState, setConnectionState] = useState<ProjectEventsConnectionState>('idle')
+  const [streamGeneration, setStreamGeneration] = useState(0)
+  const latestSeqRef = useRef(0)
 
   const fetchSnapshot = useCallback(async (afterSeq: number, reset: boolean, signal?: AbortSignal) => {
     setLoading(true)
@@ -51,7 +63,11 @@ export function ProjectEventsPanel({ projectId }: { projectId: string }) {
       const snapshot = await getProjectEvents(projectId, afterSeq, 100, requestSignal)
       if (signal?.aborted) return
       setItems((prev) => reset ? mergeEventsMonotonic([], snapshot.items) : mergeEventsMonotonic(prev, snapshot.items))
-      setLatestSeq((prev) => reset ? snapshot.latestSeq : Math.max(prev, snapshot.latestSeq))
+      setLatestSeq((prev) => {
+        const next = reset ? snapshot.latestSeq : Math.max(prev, snapshot.latestSeq)
+        latestSeqRef.current = next
+        return next
+      })
       setLoaded(true)
     } catch (cause: unknown) {
       if (signal?.aborted) return
@@ -64,16 +80,64 @@ export function ProjectEventsPanel({ projectId }: { projectId: string }) {
   useEffect(() => {
     setItems([])
     setLatestSeq(0)
+    latestSeqRef.current = 0
     setLoaded(false)
     setError(undefined)
+    setConnectionState('idle')
   }, [projectId])
 
   useEffect(() => {
-    if (!open || loaded) return
+    if (!open) {
+      setConnectionState('idle')
+      return
+    }
     const controller = new AbortController()
-    void fetchSnapshot(0, true, controller.signal)
+    subscribeProjectEvents({
+      projectId,
+      afterSeq: latestSeqRef.current,
+      limit: 100,
+      signal: controller.signal,
+      onStateChange: (state, message) => {
+        if (controller.signal.aborted) return
+        setConnectionState(state)
+        if (state === 'connected') {
+          setError(undefined)
+        } else if (message) {
+          setError(message)
+        }
+      },
+      onSnapshot: (snapshot) => {
+        if (controller.signal.aborted) return
+        setItems((prev) => mergeEventsMonotonic(prev, snapshot.items))
+        setLatestSeq((prev) => {
+          const next = Math.max(prev, snapshot.latestSeq)
+          latestSeqRef.current = next
+          return next
+        })
+        setLoaded(true)
+      },
+      onEvent: (event) => {
+        if (controller.signal.aborted) return
+        setItems((prev) => mergeEventsMonotonic(prev, [event]))
+        setLatestSeq((prev) => {
+          const next = Math.max(prev, event.seq)
+          latestSeqRef.current = next
+          return next
+        })
+        setLoaded(true)
+      },
+    })
     return () => controller.abort()
-  }, [open, loaded, fetchSnapshot])
+  }, [open, projectId, streamGeneration])
+
+  const handleReloadSnapshot = useCallback(() => {
+    setItems([])
+    setLatestSeq(0)
+    latestSeqRef.current = 0
+    setLoaded(false)
+    setError(undefined)
+    setStreamGeneration((prev) => prev + 1)
+  }, [])
 
   return (
     <details
@@ -96,10 +160,13 @@ export function ProjectEventsPanel({ projectId }: { projectId: string }) {
             className="button outline"
             type="button"
             disabled={loading}
-            onClick={() => void fetchSnapshot(0, true)}
+            onClick={handleReloadSnapshot}
           >
             重新载入快照
           </button>
+          <span className="project-management-help" data-testid="project-events-status">
+            {connectionStateLabels[connectionState]}
+          </span>
           <span className="project-management-help" data-testid="project-events-cursor">
             当前游标：#{latestSeq}（共 {items.length} 条）
           </span>
