@@ -16,6 +16,7 @@ var (
 	errSEMNames      = errors.New("请为每个潜变量填写不重复的名称（最多 128 个 UTF-8 字节）。")
 	errSEMPaths      = errors.New("结构方程路径模型请定义 1 至 10 条互异的有向路径，起止潜变量须已定义且不可相同。")
 	errSEMCycle      = errors.New("结构方程路径不能包含环路或自环，请确保路径构成有向无环图（DAG）。")
+	errSEMEstimator  = errors.New("SEM 估计方法仅支持 ml_latent_v1（潜在变量极大似然估计）或 composite_path_v1（合成分数路径分析）。")
 )
 
 // SEMPathOptions defines one directed structural path from one construct to another.
@@ -28,18 +29,21 @@ type SEMPathOptions struct {
 type SEMOptions struct {
 	Constructs []CFAConstructOptions `json:"constructs"`
 	Paths      []SEMPathOptions      `json:"paths"`
+	Estimator  string                `json:"estimator,omitempty"`
 }
 
-// SEMPathResult holds one estimated standardized structural path coefficient.
+// SEMPathResult holds one estimated standardized structural path coefficient
+// (and unstandardized beta when estimated via ML SEM).
 type SEMPathResult struct {
-	From     string   `json:"from"`
-	To       string   `json:"to"`
-	Beta     float64  `json:"beta"`
-	StdError float64  `json:"stdError"`
-	TStat    *float64 `json:"tStat,omitempty"`
+	From               string   `json:"from"`
+	To                 string   `json:"to"`
+	Beta               float64  `json:"beta"`
+	UnstandardizedBeta *float64 `json:"unstandardizedBeta,omitempty"`
+	StdError           float64  `json:"stdError"`
+	TStat              *float64 `json:"tStat,omitempty"`
 }
 
-// SEMEndogenousResult summarizes the structural OLS regression for one endogenous construct.
+// SEMEndogenousResult summarizes the structural regression / variance explained for one endogenous construct.
 type SEMEndogenousResult struct {
 	Construct        string   `json:"construct"`
 	Predictors       []string `json:"predictors"`
@@ -51,15 +55,16 @@ type SEMEndogenousResult struct {
 // SEMFitIndices holds covariance-based goodness-of-fit indices comparing the
 // observed indicator correlation matrix S with the model-implied matrix Sigma-hat.
 type SEMFitIndices struct {
-	ChiSquare float64 `json:"chiSquare"`
-	DF        int     `json:"df"`
-	CFI       float64 `json:"cfi"`
-	TLI       float64 `json:"tli"`
-	RMSEA     float64 `json:"rmsea"`
-	SRMR      float64 `json:"srmr"`
+	ChiSquare float64  `json:"chiSquare"`
+	DF        int      `json:"df"`
+	PValue    *float64 `json:"pValue,omitempty"`
+	CFI       float64  `json:"cfi"`
+	TLI       float64  `json:"tli"`
+	RMSEA     float64  `json:"rmsea"`
+	SRMR      float64  `json:"srmr"`
 }
 
-// SEMResult holds measurement model validity and structural path regression results.
+// SEMResult holds measurement model validity and structural path estimation results.
 type SEMResult struct {
 	Constructs        []CFAConstructResult  `json:"constructs"`
 	Paths             []SEMPathResult       `json:"paths"`
@@ -72,11 +77,27 @@ type SEMResult struct {
 // SEM reports latent path analysis over complete numeric valid rows.
 type SEM struct {
 	SEMOptions
+	MethodVersion     string     `json:"methodVersion,omitempty"`
+	MethodLabel       string     `json:"methodLabel,omitempty"`
+	Converged         *bool      `json:"converged,omitempty"`
+	Iterations        int        `json:"iterations,omitempty"`
+	Warnings          []string   `json:"warnings,omitempty"`
 	Included          int        `json:"included"`
 	Missing           int        `json:"missing"`
 	NonNumeric        int        `json:"nonNumeric"`
 	Result            *SEMResult `json:"result,omitempty"`
 	UnavailableReason string     `json:"unavailableReason,omitempty"`
+}
+
+func normalizeSEMEstimator(raw string) (string, string, error) {
+	switch strings.TrimSpace(raw) {
+	case "", SEMEstimatorCompositePath:
+		return SEMEstimatorCompositePath, semLabelCompositePath, nil
+	case SEMEstimatorMLLatent:
+		return SEMEstimatorMLLatent, semLabelMLLatent, nil
+	default:
+		return "", "", errSEMEstimator
+	}
 }
 
 type semEdge struct {
@@ -93,6 +114,10 @@ type semAccumulator struct {
 }
 
 func newSEM(options SEMOptions, header []string, byName map[string]int) (*semAccumulator, error) {
+	estimator, methodLabel, err := normalizeSEMEstimator(options.Estimator)
+	if err != nil {
+		return nil, err
+	}
 	normalized, allIndices, slicesRange, err := normalizeConstructs(
 		options.Constructs, "sem.constructs.columns", header, byName, errSEMConstructs, errSEMNames,
 	)
@@ -166,7 +191,10 @@ func newSEM(options SEMOptions, header []string, byName map[string]int) (*semAcc
 			SEMOptions: SEMOptions{
 				Constructs: normalized,
 				Paths:      normalizedPaths,
+				Estimator:  estimator,
 			},
+			MethodVersion: estimator,
+			MethodLabel:   methodLabel,
 		},
 		allIndices:      allIndices,
 		constructSlices: slicesRange,
@@ -196,6 +224,33 @@ func (a *semAccumulator) add(record []string) {
 
 func (a *semAccumulator) finish() *SEM {
 	result := &a.SEM
+	if a.Estimator == SEMEstimatorMLLatent {
+		mlOut := estimateLatentML(a.Constructs, a.constructSlices, a.edges, a.Paths, a.rows, true)
+		if mlOut.unavailable != "" {
+			result.UnavailableReason = mlOut.unavailable
+			if mlOut.iterations > 0 {
+				conv := mlOut.converged
+				result.Converged = &conv
+				result.Iterations = mlOut.iterations
+			}
+			result.Warnings = mlOut.warnings
+			return result
+		}
+		conv := mlOut.converged
+		result.Converged = &conv
+		result.Iterations = mlOut.iterations
+		result.Warnings = mlOut.warnings
+		result.Result = &SEMResult{
+			Constructs:        mlOut.cfaResult.Constructs,
+			Paths:             mlOut.semPaths,
+			Endogenous:        mlOut.endogenous,
+			CorrelationMatrix: mlOut.cfaResult.CorrelationMatrix,
+			DiscriminantValid: mlOut.cfaResult.DiscriminantValid,
+			FitIndices:        mlOut.fitIndices,
+		}
+		return result
+	}
+
 	measurement, stdScores, unavailable := computeMeasurementModel(a.Constructs, a.constructSlices, a.rows, len(a.allIndices))
 	if unavailable != "" {
 		result.UnavailableReason = unavailable
@@ -268,6 +323,8 @@ func (a *semAccumulator) finish() *SEM {
 	}
 
 	fitIndices := computeSEMFitIndices(a.rows, a.constructSlices, measurement, a.edges, pathResults, r2ByTarget)
+	conv := true
+	result.Converged = &conv
 
 	result.Result = &SEMResult{
 		Constructs:        measurement.Constructs,
@@ -428,9 +485,11 @@ func computeSEMFitIndices(
 		}
 	}
 
+	pVal := chiSquareUpperTail(chiSquare, df)
 	return &SEMFitIndices{
 		ChiSquare: chiSquare,
 		DF:        df,
+		PValue:    &pVal,
 		CFI:       cfi,
 		TLI:       tli,
 		RMSEA:     rmsea,

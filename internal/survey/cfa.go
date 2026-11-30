@@ -17,6 +17,7 @@ const (
 var (
 	errCFAConstructs = errors.New("基础 CFA 分析请定义 2 至 6 个潜变量，每个潜变量包含 2 至 10 个互异的可统计字段。")
 	errCFANames      = errors.New("请为每个潜变量填写不重复的名称（最多 128 个 UTF-8 字节）。")
+	errCFAEstimator  = errors.New("CFA 估计方法仅支持 ml_latent_v1（潜在变量极大似然估计）或 pca_screening_v1（主成分筛查）。")
 )
 
 // CFAConstructOptions defines one latent construct and its observed indicator columns.
@@ -25,15 +26,19 @@ type CFAConstructOptions struct {
 	Columns []string `json:"columns"`
 }
 
-// CFAOptions configures basic first-order CFA convergent and discriminant validity.
+// CFAOptions configures first-order CFA convergent and discriminant validity.
 type CFAOptions struct {
 	Constructs []CFAConstructOptions `json:"constructs"`
+	Estimator  string                `json:"estimator,omitempty"`
 }
 
-// CFAItemResult holds the standardized factor loading for one indicator item.
+// CFAItemResult holds the standardized factor loading (and ML unstandardized/SE/error variance) for one indicator item.
 type CFAItemResult struct {
-	Column  string  `json:"column"`
-	Loading float64 `json:"loading"`
+	Column                string   `json:"column"`
+	Loading               float64  `json:"loading"`
+	UnstandardizedLoading *float64 `json:"unstandardizedLoading,omitempty"`
+	StdError              *float64 `json:"stdError,omitempty"`
+	ErrorVariance         *float64 `json:"errorVariance,omitempty"`
 }
 
 // CFAConstructResult reports loadings, CR, AVE, sqrt(AVE), and validity flags for one construct.
@@ -48,21 +53,39 @@ type CFAConstructResult struct {
 	DiscriminantValid        bool            `json:"discriminantValid"`
 }
 
-// CFAResult reports per-construct convergent validity and Fornell-Larcker discriminant validity.
+// CFAResult reports per-construct convergent validity, Fornell-Larcker discriminant validity,
+// and (for ML CFA) covariance goodness-of-fit indices.
 type CFAResult struct {
 	Constructs        []CFAConstructResult `json:"constructs"`
 	CorrelationMatrix [][]float64          `json:"correlationMatrix"`
 	DiscriminantValid bool                 `json:"discriminantValid"`
+	FitIndices        *SEMFitIndices       `json:"fitIndices,omitempty"`
 }
 
-// CFA reports basic confirmatory factor validity metrics over complete valid rows.
+// CFA reports confirmatory factor validity metrics over complete valid rows.
 type CFA struct {
 	CFAOptions
+	MethodVersion     string     `json:"methodVersion,omitempty"`
+	MethodLabel       string     `json:"methodLabel,omitempty"`
+	Converged         *bool      `json:"converged,omitempty"`
+	Iterations        int        `json:"iterations,omitempty"`
+	Warnings          []string   `json:"warnings,omitempty"`
 	Included          int        `json:"included"`
 	Missing           int        `json:"missing"`
 	NonNumeric        int        `json:"nonNumeric"`
 	Result            *CFAResult `json:"result,omitempty"`
 	UnavailableReason string     `json:"unavailableReason,omitempty"`
+}
+
+func normalizeCFAEstimator(raw string) (string, string, error) {
+	switch strings.TrimSpace(raw) {
+	case "", CFAEstimatorPCAScreening:
+		return CFAEstimatorPCAScreening, cfaLabelPCAScreening, nil
+	case CFAEstimatorMLLatent:
+		return CFAEstimatorMLLatent, cfaLabelMLLatent, nil
+	default:
+		return "", "", errCFAEstimator
+	}
 }
 
 type cfaAccumulator struct {
@@ -73,6 +96,10 @@ type cfaAccumulator struct {
 }
 
 func newCFA(options CFAOptions, header []string, byName map[string]int) (*cfaAccumulator, error) {
+	estimator, methodLabel, err := normalizeCFAEstimator(options.Estimator)
+	if err != nil {
+		return nil, err
+	}
 	normalized, allIndices, slicesRange, err := normalizeConstructs(
 		options.Constructs, "cfa.constructs.columns", header, byName, errCFAConstructs, errCFANames,
 	)
@@ -81,7 +108,9 @@ func newCFA(options CFAOptions, header []string, byName map[string]int) (*cfaAcc
 	}
 	return &cfaAccumulator{
 		CFA: CFA{
-			CFAOptions: CFAOptions{Constructs: normalized},
+			CFAOptions:    CFAOptions{Constructs: normalized, Estimator: estimator},
+			MethodVersion: estimator,
+			MethodLabel:   methodLabel,
 		},
 		allIndices:      allIndices,
 		constructSlices: slicesRange,
@@ -110,11 +139,33 @@ func (a *cfaAccumulator) add(record []string) {
 
 func (a *cfaAccumulator) finish() *CFA {
 	result := &a.CFA
+	if a.Estimator == CFAEstimatorMLLatent {
+		mlOut := estimateLatentML(a.Constructs, a.constructSlices, nil, nil, a.rows, false)
+		if mlOut.unavailable != "" {
+			result.UnavailableReason = mlOut.unavailable
+			if mlOut.iterations > 0 {
+				conv := mlOut.converged
+				result.Converged = &conv
+				result.Iterations = mlOut.iterations
+			}
+			result.Warnings = mlOut.warnings
+			return result
+		}
+		conv := mlOut.converged
+		result.Converged = &conv
+		result.Iterations = mlOut.iterations
+		result.Warnings = mlOut.warnings
+		result.Result = mlOut.cfaResult
+		return result
+	}
+
 	cfaRes, _, unavailable := computeMeasurementModel(a.Constructs, a.constructSlices, a.rows, len(a.allIndices))
 	if unavailable != "" {
 		result.UnavailableReason = unavailable
 		return result
 	}
+	conv := true
+	result.Converged = &conv
 	result.Result = cfaRes
 	return result
 }

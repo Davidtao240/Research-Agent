@@ -217,6 +217,9 @@ export interface SurveyConjoint extends SurveyConjointOptions {
   unavailableReason?: string
 }
 
+export type SurveyCFAEstimator = 'ml_latent_v1' | 'pca_screening_v1'
+export type SurveySEMEstimator = 'ml_latent_v1' | 'composite_path_v1'
+
 export interface SurveyCFAConstructOptions {
   name: string
   columns: string[]
@@ -224,11 +227,15 @@ export interface SurveyCFAConstructOptions {
 
 export interface SurveyCFAOptions {
   constructs: SurveyCFAConstructOptions[]
+  estimator?: SurveyCFAEstimator
 }
 
 export interface SurveyCFAItemResult {
   column: string
   loading: number
+  unstandardizedLoading?: number
+  stdError?: number
+  errorVariance?: number
 }
 
 export interface SurveyCFAConstructResult {
@@ -246,9 +253,15 @@ export interface SurveyCFAResult {
   constructs: SurveyCFAConstructResult[]
   correlationMatrix: number[][]
   discriminantValid: boolean
+  fitIndices?: SurveySEMFitIndices
 }
 
 export interface SurveyCFA extends SurveyCFAOptions {
+  methodVersion?: string
+  methodLabel?: string
+  converged?: boolean
+  iterations?: number
+  warnings?: string[]
   included: number
   missing: number
   nonNumeric: number
@@ -264,12 +277,14 @@ export interface SurveySEMPathOptions {
 export interface SurveySEMOptions {
   constructs: SurveyCFAConstructOptions[]
   paths: SurveySEMPathOptions[]
+  estimator?: SurveySEMEstimator
 }
 
 export interface SurveySEMPathResult {
   from: string
   to: string
   beta: number
+  unstandardizedBeta?: number
   stdError: number
   tStat?: number
 }
@@ -285,6 +300,7 @@ export interface SurveySEMEndogenousResult {
 export interface SurveySEMFitIndices {
   chiSquare: number
   df: number
+  pValue?: number
   cfi: number
   tli: number
   rmsea: number
@@ -301,6 +317,11 @@ export interface SurveySEMResult {
 }
 
 export interface SurveySEM extends SurveySEMOptions {
+  methodVersion?: string
+  methodLabel?: string
+  converged?: boolean
+  iterations?: number
+  warnings?: string[]
   included: number
   missing: number
   nonNumeric: number
@@ -679,13 +700,17 @@ function isConjointOptions(value: unknown): value is SurveyConjointOptions {
 function isCFAOptions(value: unknown): value is SurveyCFAOptions {
   const opts = value as Partial<SurveyCFAOptions> | null
   return !!opts && Array.isArray(opts.constructs) && opts.constructs.length >= 2 && opts.constructs.length <= cfaConstructLimit
+    && (opts.estimator === undefined || opts.estimator === 'ml_latent_v1' || opts.estimator === 'pca_screening_v1')
     && opts.constructs.every((c) => !!c && typeof c.name === 'string' && c.name.trim().length > 0
       && isStringList(c.columns) && c.columns.length >= 2 && c.columns.length <= cfaItemLimit)
 }
 
 function isSEMOptions(value: unknown): value is SurveySEMOptions {
-  if (!isCFAOptions(value)) return false
-  const opts = value as Partial<SurveySEMOptions>
+  const opts = value as Partial<SurveySEMOptions> | null
+  if (!opts || !Array.isArray(opts.constructs) || opts.constructs.length < 2 || opts.constructs.length > cfaConstructLimit) return false
+  if (opts.estimator !== undefined && opts.estimator !== 'ml_latent_v1' && opts.estimator !== 'composite_path_v1') return false
+  if (!opts.constructs.every((c) => !!c && typeof c.name === 'string' && c.name.trim().length > 0
+    && isStringList(c.columns) && c.columns.length >= 2 && c.columns.length <= cfaItemLimit)) return false
   return Array.isArray(opts.paths) && opts.paths.length >= 1 && opts.paths.length <= semPathLimit
     && opts.paths.every((p) => !!p && typeof p.from === 'string' && p.from.trim().length > 0
       && typeof p.to === 'string' && p.to.trim().length > 0)
@@ -892,15 +917,22 @@ function isCFA(value: unknown, valid: number): value is SurveyCFA {
   if (!isCFAOptions(value)) return false
   const r = value as Partial<SurveyCFA>
   if (!isCount(r.included) || !isCount(r.missing) || !isCount(r.nonNumeric) || r.included + r.missing + r.nonNumeric !== valid) return false
+  if (r.methodVersion !== undefined && typeof r.methodVersion !== 'string') return false
+  if (r.methodLabel !== undefined && typeof r.methodLabel !== 'string') return false
+  if (r.converged !== undefined && typeof r.converged !== 'boolean') return false
+  if (r.iterations !== undefined && !isCount(r.iterations)) return false
+  if (r.warnings !== undefined && !isStringList(r.warnings)) return false
   if (r.result === undefined) return typeof r.unavailableReason === 'string' && r.unavailableReason.length > 0
   const res = r.result
   return !!res && Array.isArray(res.constructs) && Array.isArray(res.correlationMatrix) && typeof res.discriminantValid === 'boolean'
+    && (res.fitIndices === undefined || isSEMFitIndices(res.fitIndices))
 }
 
 function isSEMFitIndices(value: unknown): value is SurveySEMFitIndices {
   const f = value as Partial<SurveySEMFitIndices> | null
   return !!f && isFiniteNumber(f.chiSquare) && f.chiSquare >= 0
-    && isCount(f.df) && f.df > 0
+    && isCount(f.df)
+    && (f.pValue === undefined || isFiniteNumber(f.pValue))
     && isFiniteNumber(f.cfi) && isFiniteNumber(f.tli)
     && isFiniteNumber(f.rmsea) && f.rmsea >= 0
     && isFiniteNumber(f.srmr) && f.srmr >= 0
@@ -910,6 +942,11 @@ function isSEM(value: unknown, valid: number): value is SurveySEM {
   if (!isSEMOptions(value)) return false
   const r = value as Partial<SurveySEM>
   if (!isCount(r.included) || !isCount(r.missing) || !isCount(r.nonNumeric) || r.included + r.missing + r.nonNumeric !== valid) return false
+  if (r.methodVersion !== undefined && typeof r.methodVersion !== 'string') return false
+  if (r.methodLabel !== undefined && typeof r.methodLabel !== 'string') return false
+  if (r.converged !== undefined && typeof r.converged !== 'boolean') return false
+  if (r.iterations !== undefined && !isCount(r.iterations)) return false
+  if (r.warnings !== undefined && !isStringList(r.warnings)) return false
   if (r.result === undefined) return typeof r.unavailableReason === 'string' && r.unavailableReason.length > 0
   const res = r.result
   return !!res && Array.isArray(res.constructs) && Array.isArray(res.paths) && Array.isArray(res.endogenous)

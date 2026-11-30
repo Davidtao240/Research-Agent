@@ -109,7 +109,7 @@ func MapSettings(source Options, sourceColumns, targetColumns []string, fields [
 				Columns: translateList(c.Columns),
 			}
 		}
-		result.CFA = &CFAOptions{Constructs: constructs}
+		result.CFA = &CFAOptions{Constructs: constructs, Estimator: cfa.Estimator}
 	}
 	if sem := source.SEM; sem != nil {
 		constructs := make([]CFAConstructOptions, len(sem.Constructs))
@@ -120,7 +120,7 @@ func MapSettings(source Options, sourceColumns, targetColumns []string, fields [
 			}
 		}
 		paths := append([]SEMPathOptions(nil), sem.Paths...)
-		result.SEM = &SEMOptions{Constructs: constructs, Paths: paths}
+		result.SEM = &SEMOptions{Constructs: constructs, Paths: paths, Estimator: sem.Estimator}
 	}
 	for _, rule := range source.CategoryMappings {
 		rule.Column = translate(rule.Column)
