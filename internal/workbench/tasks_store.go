@@ -548,7 +548,11 @@ func (s *Store) finishTask(ctx context.Context, projectID string, task Task, sta
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.notifyWebPushAfterTaskFinish(ctx, projectID, task, status)
+	return nil
 }
 
 type taskArtifact struct {

@@ -561,6 +561,10 @@ func (s *Store) finalizeScriptRunTerminal(runID, status, phase string, exitCode 
 	}
 	if err := tx.Commit(); err != nil {
 		slog.Error("commit finalize script run", "run_id", runID, "status", status, "error", err)
+		return
+	}
+	if status == scriptStatusFailed || status == scriptStatusTimedOut {
+		s.notifyWebPushScriptRun(ctx, projectID, runID, scriptPath, status)
 	}
 }
 
@@ -649,7 +653,9 @@ func (s *Store) finalizeScriptRunSucceeded(runID string, exitCode *int, stdout, 
 	}
 	if err := tx.Commit(); err != nil {
 		slog.Error("commit succeeded script run", "run_id", runID, "error", err)
+		return
 	}
+	s.notifyWebPushScriptRun(ctx, projectID, runID, scriptPath, scriptStatusSucceeded)
 }
 
 type boundedLogBuffer struct {

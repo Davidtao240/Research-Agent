@@ -2,15 +2,25 @@ package workbench
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
+	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
+	"time"
 )
 
 func TestWebPushConfigSubscriptionsAndMigrationV68(t *testing.T) {
@@ -188,5 +198,329 @@ func TestWebPushConfigSubscriptionsAndMigrationV68(t *testing.T) {
 	}
 	if _, created, err := upgraded.upsertPushSubscription(ctx, "https://push.example.com/upgraded", "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4", "BTBZMqHH6r4Tts7J_aSIgg"); err != nil || !created {
 		t.Fatalf("upgraded v68 store failed to persist push subscription: created=%v err=%v", created, err)
+	}
+}
+
+func generateTestVAPIDKeys(t *testing.T) (*ecdsa.PrivateKey, string, string) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubBytes := make([]byte, 65)
+	pubBytes[0] = 0x04
+	priv.PublicKey.X.FillBytes(pubBytes[1:33])
+	priv.PublicKey.Y.FillBytes(pubBytes[33:65])
+	privBytes := make([]byte, 32)
+	priv.D.FillBytes(privBytes)
+	return priv, base64.RawURLEncoding.EncodeToString(pubBytes), base64.RawURLEncoding.EncodeToString(privBytes)
+}
+
+func verifyVAPIDHeader(t *testing.T, authHeader, wantPub, wantAud, wantSub string, pubKey *ecdsa.PublicKey) {
+	t.Helper()
+	if !strings.HasPrefix(authHeader, "vapid ") {
+		t.Fatalf("expected vapid Authorization header, got %q", authHeader)
+	}
+	parts := strings.Split(strings.TrimPrefix(authHeader, "vapid "), ",")
+	var jwtToken, keyParam string
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if strings.HasPrefix(part, "t=") {
+			jwtToken = strings.TrimPrefix(part, "t=")
+		} else if strings.HasPrefix(part, "k=") {
+			keyParam = strings.TrimPrefix(part, "k=")
+		}
+	}
+	if keyParam != wantPub {
+		t.Fatalf("VAPID k= mismatch: got %q want %q", keyParam, wantPub)
+	}
+	segments := strings.Split(jwtToken, ".")
+	if len(segments) != 3 {
+		t.Fatalf("invalid VAPID JWT format: %q", jwtToken)
+	}
+	claimsBytes, err := base64.RawURLEncoding.DecodeString(segments[1])
+	if err != nil {
+		t.Fatalf("decode JWT claims: %v", err)
+	}
+	var claims struct {
+		Aud string `json:"aud"`
+		Exp int64  `json:"exp"`
+		Sub string `json:"sub"`
+	}
+	if err := json.Unmarshal(claimsBytes, &claims); err != nil {
+		t.Fatalf("unmarshal JWT claims: %v", err)
+	}
+	if claims.Aud != wantAud || claims.Sub != wantSub || claims.Exp <= time.Now().Unix() {
+		t.Fatalf("unexpected VAPID claims: %+v (want aud=%s sub=%s)", claims, wantAud, wantSub)
+	}
+	sigBytes, err := base64.RawURLEncoding.DecodeString(segments[2])
+	if err != nil || len(sigBytes) != 64 {
+		t.Fatalf("invalid ES256 signature bytes: len=%d err=%v", len(sigBytes), err)
+	}
+	r := new(big.Int).SetBytes(sigBytes[:32])
+	s := new(big.Int).SetBytes(sigBytes[32:])
+	digest := sha256.Sum256([]byte(segments[0] + "." + segments[1]))
+	if !ecdsa.Verify(pubKey, digest[:], r, s) {
+		t.Fatalf("VAPID ES256 signature verification failed")
+	}
+}
+
+func TestWebPushServerDeliveryRetryExpiryDedupAndMigrationV70(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	privKey, pubB64, privB64 := generateTestVAPIDKeys(t)
+	const subject = "mailto:push-test@example.com"
+
+	var (
+		mu             sync.Mutex
+		okHits         int
+		okAuthHeader   string
+		okPayload      string
+		retryHits      atomic.Int32
+		goneHits       atomic.Int32
+	)
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodyBytes, _ := io.ReadAll(r.Body)
+		switch r.URL.Path {
+		case "/sub/ok":
+			mu.Lock()
+			okHits++
+			okAuthHeader = r.Header.Get("Authorization")
+			okPayload = string(bodyBytes)
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+		case "/sub/retry":
+			n := retryHits.Add(1)
+			if n == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+		case "/sub/gone":
+			goneHits.Add(1)
+			w.WriteHeader(http.StatusGone)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer gateway.Close()
+
+	handler := NewHandler(store, nil, HandlerConfig{
+		WebPushPublicKey:  pubB64,
+		WebPushPrivateKey: privB64,
+		WebPushSubject:    subject,
+		WebPushHTTPClient: gateway.Client(),
+	})
+	// Use fast backoff in tests while preserving full retry behavior.
+	store.configureWebPush(webPushConfig{
+		PublicKey:    pubB64,
+		PrivateKey:   privB64,
+		Subject:      subject,
+		HTTPClient:   gateway.Client(),
+		MaxAttempts:  3,
+		RetryBackoff: 10 * time.Millisecond,
+	})
+
+	project, _, err := store.createProject(ctx, createProjectInput{
+		RequestID:  "wp-delivery-proj",
+		Title:      "Web Push 投递验证课题",
+		TemplateID: "freeform",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		sampleP256dh = "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4"
+		sampleAuth   = "BTBZMqHH6r4Tts7J_aSIgg"
+	)
+	subOK, _, err := store.upsertPushSubscription(ctx, gateway.URL+"/sub/ok", sampleP256dh, sampleAuth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subRetry, _, err := store.upsertPushSubscription(ctx, gateway.URL+"/sub/retry", sampleP256dh, sampleAuth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subGone, _, err := store.upsertPushSubscription(ctx, gateway.URL+"/sub/gone", sampleP256dh, sampleAuth)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// (a) Trigger real task completion -> enqueues & delivers to all 3 subscriptions:
+	//     /sub/ok -> 201 Created with valid VAPID JWT
+	//     /sub/retry -> 503 then 201 Created on retry (attempts=2)
+	//     /sub/gone -> 410 Gone, marks EXPIRED and deactivates subscription
+	proposed, _, err := store.applyTaskRequest(ctx, taskRequest{
+		ProjectID:   project.ProjectID,
+		Action:      proposeTask,
+		RequestID:   "wp-task-1",
+		Instruction: "生成阶段总结",
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.applyTaskRequest(ctx, taskRequest{
+		ProjectID:        project.ProjectID,
+		TaskID:           proposed.TaskID,
+		Action:           confirmTask,
+		RequestID:        "wp-task-1-confirm",
+		ExpectedRevision: proposed.Revision,
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := store.claimQueuedTask(ctx, project.ProjectID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.finishTask(ctx, project.ProjectID, claimed, taskSucceeded, "", taskResult{markdown: "# 总结完成\n"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait for async deliveries to settle.
+	deadline := time.Now().Add(5 * time.Second)
+	var statusResp pushSubscriptionsStatusResponse
+	for time.Now().Before(deadline) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1"+webPushSubscriptionsPath+"?projectId="+project.ProjectID, nil)
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET push subscriptions returned %d: %s", rec.Code, rec.Body)
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &statusResp); err != nil {
+			t.Fatal(err)
+		}
+		if len(statusResp.Deliveries) == 3 && statusResp.DeliveryStats.Pending == 0 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if statusResp.DeliveryStats.Pending != 0 || statusResp.DeliveryStats.Sent != 2 || statusResp.DeliveryStats.Expired != 1 {
+		t.Fatalf("unexpected delivery stats after initial task push: %+v deliveries=%+v", statusResp.DeliveryStats, statusResp.Deliveries)
+	}
+
+	// Verify (a) VAPID Authorization header & payload receipt on /sub/ok.
+	mu.Lock()
+	gotOKHits, gotAuth, gotPayload := okHits, okAuthHeader, okPayload
+	mu.Unlock()
+	if gotOKHits != 1 {
+		t.Fatalf("expected 1 hit on /sub/ok, got %d", gotOKHits)
+	}
+	verifyVAPIDHeader(t, gotAuth, pubB64, gateway.URL, subject, &privKey.PublicKey)
+	if !strings.Contains(gotPayload, proposed.TaskID) || !strings.Contains(gotPayload, taskSucceeded) {
+		t.Fatalf("unexpected push payload on /sub/ok: %s", gotPayload)
+	}
+
+	// Verify (c) retry succeeded on attempt 2.
+	if retryHits.Load() != 2 {
+		t.Fatalf("expected 2 attempts on /sub/retry, got %d", retryHits.Load())
+	}
+	bySub := make(map[string]pushDeliveryRecord)
+	for _, d := range statusResp.Deliveries {
+		bySub[d.SubscriptionID] = d
+	}
+	if bySub[subOK.SubscriptionID].Status != webPushDeliverySent || bySub[subOK.SubscriptionID].HTTPStatus != http.StatusCreated {
+		t.Fatalf("unexpected /sub/ok delivery record: %+v", bySub[subOK.SubscriptionID])
+	}
+	if bySub[subRetry.SubscriptionID].Status != webPushDeliverySent || bySub[subRetry.SubscriptionID].Attempts != 2 || bySub[subRetry.SubscriptionID].HTTPStatus != http.StatusCreated {
+		t.Fatalf("unexpected /sub/retry delivery record: %+v", bySub[subRetry.SubscriptionID])
+	}
+	if bySub[subGone.SubscriptionID].Status != webPushDeliveryExpired || bySub[subGone.SubscriptionID].HTTPStatus != http.StatusGone {
+		t.Fatalf("unexpected /sub/gone delivery record: %+v", bySub[subGone.SubscriptionID])
+	}
+
+	// Verify (d) /sub/gone was deactivated (active=false) and countPushSubscriptions dropped to 2.
+	if activeCount, err := store.countPushSubscriptions(ctx); err != nil || activeCount != 2 {
+		t.Fatalf("expected 2 active subscriptions after 410 Gone, got %d (%v)", activeCount, err)
+	}
+
+	// Verify (b) deduplication: re-enqueuing the same eventKey inserts 0 rows and sends nothing.
+	dupEventKey := "task:" + proposed.TaskID + ":" + taskSucceeded
+	inserted, err := store.enqueueWebPush(ctx, project.ProjectID, dupEventKey, map[string]any{"kind": projectEventTaskUpdated})
+	if err != nil || inserted != 0 {
+		t.Fatalf("expected 0 inserted rows on duplicate eventKey, got inserted=%d err=%v", inserted, err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	afterDupHits := okHits
+	mu.Unlock()
+	if afterDupHits != 1 {
+		t.Fatalf("duplicate eventKey triggered extra delivery: hits=%d", afterDupHits)
+	}
+
+	// Verify (d) subsequent event does NOT send to deactivated /sub/gone.
+	inserted2, err := store.enqueueWebPush(ctx, project.ProjectID, "workflow:wf-1:WAITING_CHECKPOINT:2", map[string]any{
+		"kind":   projectEventWorkflowCheckpoint,
+		"status": workflowWaiting,
+	})
+	if err != nil || inserted2 != 2 {
+		t.Fatalf("expected 2 active subscriptions to receive next event (excluding deactivated 410), got inserted=%d err=%v", inserted2, err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		stats, err := store.readPushDeliveryStats(ctx)
+		if err == nil && stats.Pending == 0 && stats.Sent == 4 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if goneHits.Load() != 1 {
+		t.Fatalf("deactivated 410 subscription was sent to again: hits=%d", goneHits.Load())
+	}
+
+	// Verify (e) DB migration v69 -> v70 preserves projects & push_subscriptions and enables web_push_deliveries.
+	v69Dir := filepath.Join(t.TempDir(), "v69")
+	if err := os.MkdirAll(v69Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacyDB, err := sql.Open("sqlite", filepath.Join(v69Dir, workspaceDatabase))
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyDB.SetMaxOpenConns(1)
+	if err := migrate(legacyDB, 69); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(createdAtLayout)
+	if _, err := legacyDB.ExecContext(ctx, `INSERT INTO projects (project_id, request_id, title, created_title, template_id, status, revision, created_at)
+		VALUES ('p-v69', 'req-v69', 'v69课题', 'v69课题', 'freeform', 'READY', 1, ?)`, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacyDB.ExecContext(ctx, `INSERT INTO push_subscriptions (subscription_id, endpoint, p256dh, auth, created_at)
+		VALUES ('sub-v69', 'https://push.example.com/v69', ?, ?, ?)`, sampleP256dh, sampleAuth, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacyDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	upgraded, err := Open(v69Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upgraded.Close()
+
+	var ver int
+	if err := upgraded.db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&ver); err != nil || ver != 70 {
+		t.Fatalf("expected upgraded schema version 70, got %d (%v)", ver, err)
+	}
+	if count, err := upgraded.countPushSubscriptions(ctx); err != nil || count != 1 {
+		t.Fatalf("expected existing v69 push subscription active after v70 upgrade, got count=%d err=%v", count, err)
+	}
+	if inserted, err := upgraded.enqueueWebPush(ctx, "p-v69", "script:run-1:SUCCEEDED", map[string]any{"status": "SUCCEEDED"}); err != nil || inserted != 1 {
+		t.Fatalf("upgraded v70 store failed to enqueue web push delivery: inserted=%d err=%v", inserted, err)
+	}
+	// Deleting project cleans up web_push_deliveries cleanly.
+	if err := upgraded.deleteProject(ctx, "p-v69", deleteProjectInput{ExpectedRevision: 1, ConfirmTitle: "v69课题"}); err != nil {
+		t.Fatalf("deleteProject failed with web_push_deliveries: %v", err)
+	}
+	var remainingDeliveries int
+	if err := upgraded.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM web_push_deliveries WHERE project_id = 'p-v69'`).Scan(&remainingDeliveries); err != nil || remainingDeliveries != 0 {
+		t.Fatalf("expected web_push_deliveries cleaned on project delete, got %d (%v)", remainingDeliveries, err)
 	}
 }

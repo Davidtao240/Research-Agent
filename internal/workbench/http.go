@@ -48,6 +48,7 @@ type HandlerConfig struct {
 	WebPushPublicKey            string
 	WebPushPrivateKey           string
 	WebPushSubject              string
+	WebPushHTTPClient           *http.Client
 	DocxRenderer                string
 	literature                  literatureSource
 }
@@ -93,12 +94,21 @@ func NewHandler(store *Store, webFS fs.FS, config HandlerConfig) http.Handler {
 	researchTasks{store: store, model: config.Model, editModel: editModel}.register(mux)
 	store.registerTaskQueue(mux)
 	store.registerNotifications(mux)
-	webPush{
+	wp := webPush{
 		store:      store,
 		publicKey:  config.WebPushPublicKey,
 		privateKey: config.WebPushPrivateKey,
 		subject:    config.WebPushSubject,
-	}.register(mux)
+	}
+	wp.register(mux)
+	if wp.vapidConfigured() || config.WebPushHTTPClient != nil {
+		store.configureWebPush(webPushConfig{
+			PublicKey:  config.WebPushPublicKey,
+			PrivateKey: config.WebPushPrivateKey,
+			Subject:    config.WebPushSubject,
+			HTTPClient: config.WebPushHTTPClient,
+		})
+	}
 	wordPython := strings.TrimSpace(config.WordPython)
 	scriptPython := strings.TrimSpace(config.ScriptPython)
 	softwarePDFFont := strings.TrimSpace(config.SoftwarePDFFont)
