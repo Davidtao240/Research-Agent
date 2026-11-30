@@ -139,7 +139,7 @@ func NewHandler(store *Store, webFS fs.FS, config HandlerConfig) http.Handler {
 	mux.HandleFunc("GET /api/v1/templates", listProjectTemplates)
 	mux.HandleFunc("/api/v1/templates", methodNotAllowed("GET, HEAD"))
 	mux.HandleFunc("GET "+projectsPath, store.handleListProjects)
-	mux.HandleFunc("POST "+projectsPath, store.handleCreateProject)
+	mux.HandleFunc("POST "+projectsPath, store.handleCreateProject(config.Model, flowModels))
 	mux.HandleFunc(projectsPath, methodNotAllowed("GET, HEAD, POST"))
 	store.registerProjectArchiveAndDelete(mux)
 	store.registerProjectMemory(mux)
@@ -207,53 +207,80 @@ func isLoopbackHost(host string) bool {
 	return strings.EqualFold(host, "localhost") || net.ParseIP(strings.Trim(host, "[]")).IsLoopback()
 }
 
-func (s *Store) handleCreateProject(w http.ResponseWriter, r *http.Request) {
-	var input createProjectInput
-	if !readJSON(w, r, &input, 8<<10) {
-		return
-	}
-	if !validRequestID(input.RequestID) {
-		writeError(w, http.StatusBadRequest, "INVALID_INPUT", "requestId must be nonblank, at most 128 bytes, and contain no control characters")
-		return
-	}
-	input.Title = strings.TrimSpace(input.Title)
-	if !validProjectTitle(input.Title) {
-		writeError(w, http.StatusBadRequest, "INVALID_INPUT", "研究题目须为 1 至 200 个字符，且不能包含空字符。")
-		return
-	}
-	if !validProjectTemplate(input.TemplateID) {
-		writeError(w, http.StatusBadRequest, "INVALID_INPUT", "Unknown project template")
-		return
-	}
-	if input.StartMode != "" {
-		switch input.StartMode {
-		case projectStartSaveOnly, projectStartCollaborate:
-		case projectStartWorkflow:
-			if projectWorkflowKey(input.TemplateID) == "" {
-				writeError(w, http.StatusBadRequest, "INVALID_INPUT", "只有工作流模板支持创建后立即启动工作流。")
-				return
-			}
-		default:
-			writeError(w, http.StatusBadRequest, "INVALID_INPUT", "请选择受支持的建项起始方式。")
+type createProjectResponse struct {
+	Project
+	WorkflowRun *WorkflowRun `json:"workflowRun,omitempty"`
+}
+
+func (s *Store) handleCreateProject(model *inference.Client, models workflowModels) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var input createProjectInput
+		if !readJSON(w, r, &input, 6*maxPaperOutlineBytes+(8<<10)) {
 			return
 		}
-	}
+		if !validRequestID(input.RequestID) {
+			writeError(w, http.StatusBadRequest, "INVALID_INPUT", "requestId must be nonblank, at most 128 bytes, and contain no control characters")
+			return
+		}
+		input.Title = strings.TrimSpace(input.Title)
+		if !validProjectTitle(input.Title) {
+			writeError(w, http.StatusBadRequest, "INVALID_INPUT", "研究题目须为 1 至 200 个字符，且不能包含空字符。")
+			return
+		}
+		if !validProjectTemplate(input.TemplateID) {
+			writeError(w, http.StatusBadRequest, "INVALID_INPUT", "Unknown project template")
+			return
+		}
+		if input.StartMode != "" {
+			switch input.StartMode {
+			case projectStartSaveOnly, projectStartCollaborate:
+			case projectStartWorkflow:
+				if projectWorkflowKey(input.TemplateID) == "" {
+					writeError(w, http.StatusBadRequest, "INVALID_INPUT", "只有工作流模板支持创建后立即启动工作流。")
+					return
+				}
+			default:
+				writeError(w, http.StatusBadRequest, "INVALID_INPUT", "请选择受支持的建项起始方式。")
+				return
+			}
+		}
+		if input.WorkflowOptions != nil {
+			if input.StartMode != projectStartWorkflow {
+				writeError(w, http.StatusBadRequest, "INVALID_INPUT", "仅在选择创建后立即启动工作流时才可设置工作流启动参数。")
+				return
+			}
+			if input.WorkflowOptions.ModelID != "" &&
+				input.WorkflowOptions.ModelID != defaultModelID &&
+				input.WorkflowOptions.ModelID != alternateWorkflowModelID {
+				writeError(w, http.StatusBadRequest, "INVALID_INPUT", "请选择启动本轮工作流所用的模型。")
+				return
+			}
+		}
 
-	project, created, err := s.createProject(r.Context(), input)
-	if errors.Is(err, errRequestConflict) {
-		writeError(w, http.StatusConflict, "REQUEST_ID_CONFLICT", errRequestConflict.Error())
-		return
+		project, run, created, err := s.createProjectWithWorkflow(r.Context(), input, model != nil, models)
+		if errors.Is(err, errRequestConflict) {
+			writeError(w, http.StatusConflict, "REQUEST_ID_CONFLICT", errRequestConflict.Error())
+			return
+		}
+		if err != nil {
+			if input.StartMode == projectStartWorkflow {
+				writeWorkflowError(w, "create project", err)
+				return
+			}
+			writeStoreError(w, "create project", err)
+			return
+		}
+		if run != nil && run.Status == taskQueued && model != nil {
+			s.kickTaskQueue(project.ProjectID, model)
+		}
+		resp := createProjectResponse{Project: project, WorkflowRun: run}
+		if created {
+			w.Header().Set("Location", projectsPath+"/"+project.ProjectID)
+			writeJSON(w, http.StatusCreated, resp)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
 	}
-	if err != nil {
-		writeStoreError(w, "create project", err)
-		return
-	}
-	if created {
-		w.Header().Set("Location", projectsPath+"/"+project.ProjectID)
-		writeJSON(w, http.StatusCreated, project)
-		return
-	}
-	writeJSON(w, http.StatusOK, project)
 }
 
 func (s *Store) handleGetProject(w http.ResponseWriter, r *http.Request) {

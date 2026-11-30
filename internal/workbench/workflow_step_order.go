@@ -139,19 +139,19 @@ func workflowStepDeps(workflowKey string) map[string][]string {
 		return map[string][]string{
 			"questionnaire": {"design"},
 			"analysis":      {"questionnaire"},
-			"manuscript":    {"questionnaire"},
+			"manuscript":    {"questionnaire", "analysis"},
 		}
 	case mathModelingWorkflow:
 		return map[string][]string{
 			"decomposition": {"analysis"},
 			"modeling":      {"decomposition"},
-			"manuscript":    {"decomposition"},
+			"manuscript":    {"decomposition", "modeling"},
 		}
 	case bigDataContestWorkflow:
 		return map[string][]string{
 			"baseline":   {"eda"},
 			"iteration":  {"baseline"},
-			"manuscript": {"baseline"},
+			"manuscript": {"baseline", "iteration"},
 		}
 	default:
 		return nil

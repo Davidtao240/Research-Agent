@@ -61,10 +61,22 @@ export function CreateProjectForm({ templateItems, onCreated }: {
     setSubmitError('')
     const previous = attempt.current
     const payloadStartMode = effectiveStartMode === 'save_only' ? undefined : effectiveStartMode
+    const payloadWorkflowOptions = payloadStartMode === 'start_workflow' && contest?.id
+      ? { contestId: contest.id }
+      : undefined
     // The same payload can be retried if the server stored it before the response was lost.
-    const input = previous?.title === trimmed && previous.templateId === template && previous.startMode === payloadStartMode
+    const input: CreateProject = previous?.title === trimmed
+      && previous.templateId === template
+      && previous.startMode === payloadStartMode
+      && previous.workflowOptions?.contestId === payloadWorkflowOptions?.contestId
       ? previous
-      : { requestId: newRequestId(), title: trimmed, templateId: template, startMode: payloadStartMode }
+      : {
+          requestId: newRequestId(),
+          title: trimmed,
+          templateId: template,
+          startMode: payloadStartMode,
+          workflowOptions: payloadWorkflowOptions,
+        }
     attempt.current = input
     saving.current = true
     setPending(true)

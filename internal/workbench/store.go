@@ -3,7 +3,10 @@ package workbench
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -50,10 +53,18 @@ const (
 )
 
 type createProjectInput struct {
-	RequestID  string `json:"requestId"`
-	Title      string `json:"title"`
-	TemplateID string `json:"templateId"`
-	StartMode  string `json:"startMode,omitempty"`
+	RequestID       string           `json:"requestId"`
+	Title           string           `json:"title"`
+	TemplateID      string           `json:"templateId"`
+	StartMode       string           `json:"startMode,omitempty"`
+	WorkflowOptions *workflowRequest `json:"workflowOptions,omitempty"`
+}
+
+type projectCreateLaunchReceipt struct {
+	RequestID         string `json:"requestId"`
+	StartMode         string `json:"startMode"`
+	WorkflowRunID     string `json:"workflowRunId,omitempty"`
+	LaunchFingerprint string `json:"launchFingerprint"`
 }
 
 type projectCursor struct {
@@ -510,40 +521,177 @@ func migrate(db *sql.DB, target int) error {
 	return tx.Commit()
 }
 
+func normalizeProjectStartMode(mode string) string {
+	if mode == "" {
+		return projectStartSaveOnly
+	}
+	return mode
+}
+
+func projectCreateWorkflowRequest(input createProjectInput, models workflowModels) workflowRequest {
+	var req workflowRequest
+	if input.WorkflowOptions != nil {
+		req = *input.WorkflowOptions
+	}
+	req.RequestID = input.RequestID
+	req.RunID = ""
+	req.ExpectedRevision = 0
+	req.models = models
+	return req
+}
+
+func projectCreateLaunchFingerprint(startMode, workflowKey string, req workflowRequest, optionsJSON string, target int) (string, error) {
+	payload := struct {
+		StartMode        string            `json:"startMode"`
+		Checkpoints      bool              `json:"checkpoints,omitempty"`
+		ThroughStep      string            `json:"throughStep,omitempty"`
+		TargetPaperCount int               `json:"targetPaperCount,omitempty"`
+		OptionsJSON      string            `json:"optionsJson,omitempty"`
+		ModelID          string            `json:"modelId,omitempty"`
+		StepModelIDs     map[string]string `json:"stepModelIds,omitempty"`
+	}{
+		StartMode: startMode,
+	}
+	if startMode == projectStartWorkflow {
+		checkpoints := defaultTemplateCheckpoints(workflowKey)
+		if req.Checkpoints != nil {
+			checkpoints = *req.Checkpoints
+		}
+		payload.Checkpoints = checkpoints
+		payload.ThroughStep = req.ThroughStep
+		payload.TargetPaperCount = target
+		payload.OptionsJSON = optionsJSON
+		payload.ModelID = req.ModelID
+		if len(req.StepModelIDs) > 0 {
+			payload.StepModelIDs = req.StepModelIDs
+		}
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:]), nil
+}
+
 func (s *Store) createProject(ctx context.Context, input createProjectInput) (Project, bool, error) {
+	project, _, created, err := s.createProjectWithWorkflow(ctx, input, false, workflowModels{})
+	return project, created, err
+}
+
+func (s *Store) createProjectWithWorkflow(ctx context.Context, input createProjectInput, modelReady bool, models workflowModels) (Project, *WorkflowRun, bool, error) {
+	startMode := normalizeProjectStartMode(input.StartMode)
 	defaultMode := turnModeChat
-	if input.StartMode == projectStartCollaborate {
+	if startMode == projectStartCollaborate {
 		defaultMode = turnModeConfirm
 	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Project{}, nil, false, err
+	}
+	defer tx.Rollback()
+
 	project := Project{
 		ProjectID: rand.Text(), Title: input.Title, TemplateID: input.TemplateID,
 		Status: projectReady, Revision: 1, CreatedAt: time.Now().UTC().Format(createdAtLayout), DefaultTurnMode: defaultMode,
 	}
-	result, err := s.db.ExecContext(ctx, `
+	result, err := tx.ExecContext(ctx, `
 		INSERT INTO projects (project_id, title, created_title, template_id, status, revision, created_at, request_id, default_turn_mode)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (request_id) DO NOTHING
 	`, project.ProjectID, project.Title, project.Title, project.TemplateID, project.Status, project.Revision, project.CreatedAt, input.RequestID, project.DefaultTurnMode)
 	if err != nil {
-		return Project{}, false, err
+		return Project{}, nil, false, err
 	}
 	inserted, err := result.RowsAffected()
 	if err != nil {
-		return Project{}, false, err
+		return Project{}, nil, false, err
 	}
 	if inserted == 1 {
-		return project, true, nil
+		var launchedRun *WorkflowRun
+		if startMode == projectStartWorkflow {
+			wfReq := projectCreateWorkflowRequest(input, models)
+			run, _, err := applyWorkflowInTx(ctx, tx, project.ProjectID, workflowStart, wfReq, modelReady)
+			if err != nil {
+				return Project{}, nil, false, err
+			}
+			fingerprint, err := projectCreateLaunchFingerprint(startMode, run.WorkflowKey, wfReq, run.optionsJSON, run.TargetPaperCount)
+			if err != nil {
+				return Project{}, nil, false, err
+			}
+			if err := appendProjectEvent(ctx, tx, project.ProjectID, projectEventProjectLaunch, input.RequestID,
+				"已创建项目并启动工作流", map[string]any{
+					"requestId":         input.RequestID,
+					"startMode":         startMode,
+					"workflowRunId":     run.RunID,
+					"launchFingerprint": fingerprint,
+				}); err != nil {
+				return Project{}, nil, false, err
+			}
+			launchedRun = &run
+		}
+		if err := tx.Commit(); err != nil {
+			return Project{}, nil, false, err
+		}
+		return project, launchedRun, true, nil
 	}
 
 	// Compare the original create request even after the research title changes.
-	project, err = scanProject(s.db.QueryRowContext(ctx, `SELECT `+projectColumns+` FROM projects
+	project, err = scanProject(tx.QueryRowContext(ctx, `SELECT `+projectColumns+` FROM projects
 		WHERE request_id = ? AND created_title = ? AND template_id = ?`, input.RequestID, input.Title, input.TemplateID))
 	if errors.Is(err, sql.ErrNoRows) {
-		return Project{}, false, errRequestConflict
+		return Project{}, nil, false, errRequestConflict
 	}
-	if err == nil {
-		project.ModelRunsUsed, err = projectModelRunsUsed(ctx, s.db, project.ProjectID)
+	if err != nil {
+		return Project{}, nil, false, err
 	}
-	return project, false, err
+	project.ModelRunsUsed, err = projectModelRunsUsed(ctx, tx, project.ProjectID)
+	if err != nil {
+		return Project{}, nil, false, err
+	}
+
+	var payloadJSON string
+	receiptErr := tx.QueryRowContext(ctx, `SELECT payload_json FROM project_events
+		WHERE project_id = ? AND kind = ? ORDER BY seq ASC LIMIT 1`,
+		project.ProjectID, projectEventProjectLaunch).Scan(&payloadJSON)
+	if receiptErr != nil && !errors.Is(receiptErr, sql.ErrNoRows) && !strings.Contains(receiptErr.Error(), "no such table: project_events") {
+		return Project{}, nil, false, receiptErr
+	}
+	if receiptErr == nil {
+		var receipt projectCreateLaunchReceipt
+		if err := json.Unmarshal([]byte(payloadJSON), &receipt); err != nil {
+			return Project{}, nil, false, err
+		}
+		if receipt.StartMode != startMode {
+			return Project{}, nil, false, errRequestConflict
+		}
+		if startMode == projectStartWorkflow {
+			key := projectWorkflowKey(input.TemplateID)
+			wfReq := projectCreateWorkflowRequest(input, models)
+			options, target, err := workflowStartSettings(ctx, tx, project.ProjectID, key, workflowStart, wfReq)
+			if err != nil {
+				return Project{}, nil, false, err
+			}
+			fingerprint, err := projectCreateLaunchFingerprint(startMode, key, wfReq, options, target)
+			if err != nil {
+				return Project{}, nil, false, err
+			}
+			if fingerprint != receipt.LaunchFingerprint {
+				return Project{}, nil, false, errRequestConflict
+			}
+			run, err := readWorkflow(ctx, tx, project.ProjectID, receipt.WorkflowRunID)
+			if err != nil {
+				return Project{}, nil, false, err
+			}
+			return project, &run, false, nil
+		}
+		return project, nil, false, nil
+	}
+
+	// No launch receipt: original create did not launch a workflow.
+	if startMode == projectStartWorkflow || project.DefaultTurnMode != defaultMode {
+		return Project{}, nil, false, errRequestConflict
+	}
+	return project, nil, false, nil
 }
 
 func (s *Store) getProject(ctx context.Context, id string) (Project, error) {
