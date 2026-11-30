@@ -15,6 +15,7 @@ const workflowStatusLabels: Record<string, string> = {
   RUNNING: '运行中',
   WAITING_CONFIRMATION: '等待确认',
   SUCCEEDED: '已完成',
+  IMPORTED: '导入的历史成果',
   FAILED: '失败',
   TIMED_OUT: '已超时',
   CANCELLED: '已取消',

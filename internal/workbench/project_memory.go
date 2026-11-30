@@ -199,6 +199,7 @@ func (s *Store) projectMemorySummary(ctx context.Context, projectID string) (Pro
 			projectID, wf.RunID).Scan(&wf.TotalSteps, &wf.SucceededSteps); err != nil {
 			return ProjectMemorySummary{}, err
 		}
+		wf.Status = workflowRunStatus(wf.Status)
 		summary.LatestWorkflow = &wf
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return ProjectMemorySummary{}, err
@@ -472,14 +473,14 @@ func listProjectExperimentLogs(ctx context.Context, tx *sql.Tx, projectID string
 			return nil, err
 		}
 		entry := projectExperimentLog{
-			Kind:       "script",
-			ID:         runID,
-			Title:      scriptPath,
-			Status:     status,
-			InputPath:  inputPath,
+			Kind:        "script",
+			ID:          runID,
+			Title:       scriptPath,
+			Status:      status,
+			InputPath:   inputPath,
 			InputSHA256: inputSHA,
-			CreatedAt:  createdAt,
-			FinishedAt: finishedAt,
+			CreatedAt:   createdAt,
+			FinishedAt:  finishedAt,
 		}
 		if entry.InputPath == "" {
 			entry.InputPath = scriptPath

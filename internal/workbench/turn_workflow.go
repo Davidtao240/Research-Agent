@@ -64,7 +64,7 @@ func (s *Store) workflowProposalOptions(ctx context.Context, project Project, mo
 	start := 0
 	action, checkpoints := workflowStart, true
 	switch run.Status {
-	case "", workflowDone, taskCancelled:
+	case "", workflowDone, workflowImported, taskCancelled:
 	case workflowRangeCompleted:
 		key, start = run.WorkflowKey, run.step
 		action = workflowContinue

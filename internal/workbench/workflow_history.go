@@ -49,6 +49,7 @@ func (api workflows) listRuns(w http.ResponseWriter, r *http.Request) {
 			writeStoreError(w, "read workflow history item", err)
 			return
 		}
+		item.Status = workflowRunStatus(item.Status)
 		items = append(items, item)
 	}
 	if err := rows.Err(); err != nil {

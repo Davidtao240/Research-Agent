@@ -17,6 +17,7 @@ export const runStatusLabels = {
   WAITING_TOPIC_CHOICE: '待选题',
   RANGE_COMPLETED: '本次范围已完成',
   COMPLETED: '全部步骤已完成',
+  IMPORTED: '导入的历史成果',
   FAILED: '失败',
   INTERRUPTED: '已中断',
 } as const

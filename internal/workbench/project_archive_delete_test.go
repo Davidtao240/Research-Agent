@@ -549,6 +549,34 @@ func TestProjectDeleteBlockedByActiveRemoteComparison(t *testing.T) {
 	}
 }
 
+func TestImportedTopicHistoryWithoutCandidateDataCanBeRead(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	project, _, err := store.createProject(ctx, createProjectInput{RequestID: "legacy-topic-import", Title: "历史选题成果", TemplateID: "topic"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Older imports recorded the task status on the synthetic run and only copied the artifact bytes.
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO workflow_runs
+		(run_id, project_id, workflow_key, status, checkpoints, created_at)
+		VALUES ('old-import', ?, ?, 'SUCCEEDED', 0, ?)`, project.ProjectID, topicWorkflow, project.CreatedAt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO tasks
+		(project_id, task_id, instruction, status, created_at, workflow_run_id, workflow_step, markdown)
+		VALUES (?, 'old-artifact', '历史选题筛选', 'SUCCEEDED', ?, 'old-import', ?, '# 筛选结果')`, project.ProjectID, project.CreatedAt, topicShortlistStep); err != nil {
+		t.Fatal(err)
+	}
+	run, err := store.latestWorkflow(ctx, project.ProjectID)
+	if err != nil || run.Status != "IMPORTED" || run.TopicChoice != nil || run.Steps[topicShortlistStep].ArtifactID != "old-artifact" {
+		t.Fatalf("expected readable archived shortlist without live topic selection, got %+v (%v)", run, err)
+	}
+}
+
 func TestProjectArchiveReorderedArtifactsRoundtripAndReplayConflict(t *testing.T) {
 	store, err := Open(t.TempDir())
 	if err != nil {
@@ -679,7 +707,24 @@ func TestProjectArchiveReorderedArtifactsRoundtripAndReplayConflict(t *testing.T
 		}
 	}
 
-	// 3. Reusing the same X-Request-Id with a different archive must return 409 REQUEST_ID_CONFLICT.
+	// 3. Imported artifacts are readable history and a fresh run can begin.
+	prior, err := store.latestWorkflow(ctx, imported.Project.ProjectID)
+	if err != nil || prior.Status != "IMPORTED" || prior.RunID == "" {
+		t.Fatalf("expected imported workflow history, got %+v (%v)", prior, err)
+	}
+	if _, applied, err := store.applyWorkflow(ctx, imported.Project.ProjectID, workflowRerun, workflowRequest{
+		RequestID: "imported-rerun", RunID: prior.RunID, ExpectedRevision: prior.Revision, StepKey: "scope",
+	}, true); applied || err != errWorkflowState {
+		t.Fatalf("imported history must be read-only: applied=%v err=%v", applied, err)
+	}
+	next, applied, err := store.applyWorkflow(ctx, imported.Project.ProjectID, workflowStart, workflowRequest{
+		RequestID: "first-run-after-import",
+	}, true)
+	if err != nil || !applied || next.RunID == prior.RunID || next.Status != taskQueued {
+		t.Fatalf("expected a new queued run after import, got %+v applied=%v err=%v", next, applied, err)
+	}
+
+	// 4. Reusing the same X-Request-Id with a different archive must return 409 REQUEST_ID_CONFLICT.
 	otherSrc, _, err := store.createProject(ctx, createProjectInput{
 		RequestID:  "arc-order-other",
 		Title:      "另一份不同归档",

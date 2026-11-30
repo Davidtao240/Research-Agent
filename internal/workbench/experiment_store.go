@@ -21,6 +21,7 @@ const (
 	workflowPausing        = "PAUSING"
 	workflowPaused         = "PAUSED"
 	workflowDone           = "COMPLETED"
+	workflowImported       = "IMPORTED"
 	workflowWaiting        = "WAITING_CHECKPOINT"
 	workflowRangeCompleted = "RANGE_COMPLETED"
 	workflowStepStale      = "STALE"
@@ -92,33 +93,33 @@ type WorkflowScope struct {
 }
 
 type WorkflowRun struct {
-	RunID               string            `json:"runId"`
-	WorkflowKey         string            `json:"workflowKey"`
-	ProjectTitle        string            `json:"projectTitle,omitempty"`
-	Revision            int               `json:"revision"`
-	Status              string            `json:"status"`
-	Checkpoints         bool              `json:"checkpoints"`
-	ConfirmEachStep     bool              `json:"confirmEachStep,omitempty"`
-	CreatedAt           string            `json:"createdAt"`
-	TargetPaperCount    int               `json:"targetPaperCount,omitempty"`
-	SourceCount         int               `json:"sourceCount,omitempty"`
-	Language            string            `json:"language,omitempty"`
-	Scope               WorkflowScope     `json:"scope"`
-	Steps               []WorkflowStep    `json:"steps"`
-	AcceptStepKey       string            `json:"acceptStepKey,omitempty"`
-	SkipStepKey         string            `json:"skipStepKey,omitempty"`
-	TopicChoice         *topicChoice      `json:"topicChoice,omitempty"`
-	Proposal            *proposalTargets  `json:"proposal,omitempty"`
-	Course              *courseSettings   `json:"course,omitempty"`
-	Software            *softwareSettings    `json:"software,omitempty"`
-	Patent              *patentSettings      `json:"patent,omitempty"`
-	Contest             *mathModelingContest `json:"contest,omitempty"`
+	RunID               string                 `json:"runId"`
+	WorkflowKey         string                 `json:"workflowKey"`
+	ProjectTitle        string                 `json:"projectTitle,omitempty"`
+	Revision            int                    `json:"revision"`
+	Status              string                 `json:"status"`
+	Checkpoints         bool                   `json:"checkpoints"`
+	ConfirmEachStep     bool                   `json:"confirmEachStep,omitempty"`
+	CreatedAt           string                 `json:"createdAt"`
+	TargetPaperCount    int                    `json:"targetPaperCount,omitempty"`
+	SourceCount         int                    `json:"sourceCount,omitempty"`
+	Language            string                 `json:"language,omitempty"`
+	Scope               WorkflowScope          `json:"scope"`
+	Steps               []WorkflowStep         `json:"steps"`
+	AcceptStepKey       string                 `json:"acceptStepKey,omitempty"`
+	SkipStepKey         string                 `json:"skipStepKey,omitempty"`
+	TopicChoice         *topicChoice           `json:"topicChoice,omitempty"`
+	Proposal            *proposalTargets       `json:"proposal,omitempty"`
+	Course              *courseSettings        `json:"course,omitempty"`
+	Software            *softwareSettings      `json:"software,omitempty"`
+	Patent              *patentSettings        `json:"patent,omitempty"`
+	Contest             *mathModelingContest   `json:"contest,omitempty"`
 	SkippedSteps        []string               `json:"skippedSteps,omitempty"`
 	StepOrder           []string               `json:"stepOrder,omitempty"`
 	MaxStepRetries      int                    `json:"maxStepRetries,omitempty"`
 	EvidenceTasks       []workflowEvidenceTask `json:"evidenceTasks,omitempty"`
 	Model               string                 `json:"model,omitempty"`
-	ReasoningEffort     string            `json:"reasoningEffort,omitempty"`
+	ReasoningEffort     string                 `json:"reasoningEffort,omitempty"`
 	modelID             string
 	modelConnection     string
 	stepModels          workflowStepModels
@@ -183,6 +184,14 @@ func (s *Store) latestWorkflow(ctx context.Context, projectID string) (WorkflowR
 	return readWorkflow(ctx, tx, projectID, "")
 }
 
+func workflowRunStatus(status string) string {
+	// The first archive importer stored imported runs with the task success status.
+	if status == taskSucceeded {
+		return workflowImported
+	}
+	return status
+}
+
 func readWorkflow(ctx context.Context, tx *sql.Tx, projectID, runID string) (WorkflowRun, error) {
 	var run WorkflowRun
 	var skipReason, mode, stepModelsJSON string
@@ -199,12 +208,15 @@ func readWorkflow(ctx context.Context, tx *sql.Tx, projectID, runID string) (Wor
 	if err != nil {
 		return WorkflowRun{}, err
 	}
+	run.Status = workflowRunStatus(run.Status)
 	if err := json.Unmarshal([]byte(stepModelsJSON), &run.stepModels); err != nil {
 		return WorkflowRun{}, err
 	}
 	run.ConfirmEachStep = mode == turnModeConfirmAll
 	run.Checkpoints = workflowCheckpoints(run.templateCheckpoints, mode)
 	switch {
+	case run.Status == workflowImported:
+		// Archives carry artifacts, without the settings used to execute the run.
 	case isProposalWorkflow(run.WorkflowKey):
 		run.Proposal = new(proposalTargets)
 		if err := json.Unmarshal([]byte(run.optionsJSON), run.Proposal); err != nil {
@@ -301,7 +313,7 @@ func readWorkflow(ctx context.Context, tx *sql.Tx, projectID, runID string) (Wor
 			if source.VersionID != "" {
 				step.Source = &source
 			}
-			if run.WorkflowKey == topicWorkflow && index == topicShortlistStep {
+			if run.Status != workflowImported && run.WorkflowKey == topicWorkflow && index == topicShortlistStep {
 				var choice topicChoice
 				if err := json.Unmarshal([]byte(topicData), &choice); err != nil {
 					return WorkflowRun{}, err
@@ -397,6 +409,9 @@ func applyWorkflowInTx(ctx context.Context, tx *sql.Tx, projectID, action string
 		if current.RunID != req.RunID || current.Revision != req.ExpectedRevision {
 			return WorkflowRun{}, false, errTaskRevision
 		}
+		if current.Status == workflowImported {
+			return WorkflowRun{}, false, errWorkflowState
+		}
 		key = current.WorkflowKey
 	}
 	if req.workflowKey != "" && req.workflowKey != key {
@@ -417,7 +432,7 @@ func applyWorkflowInTx(ctx context.Context, tx *sql.Tx, projectID, action string
 	}
 	switch action {
 	case workflowStart:
-		if current.RunID != "" && current.Status != workflowDone && current.Status != taskCancelled {
+		if current.RunID != "" && current.Status != workflowDone && current.Status != taskCancelled && current.Status != workflowImported {
 			return WorkflowRun{}, false, errWorkflowState
 		}
 		current = WorkflowRun{RunID: rand.Text(), WorkflowKey: key, rangeEnd: end}

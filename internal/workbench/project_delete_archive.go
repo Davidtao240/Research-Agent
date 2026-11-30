@@ -38,11 +38,11 @@ const (
 )
 
 var (
-	errProjectBusy             = errors.New("project has active tasks")
-	errProjectConfirmMismatch  = errors.New("confirm title does not match project title")
-	errInvalidProjectArchive   = errors.New("invalid project archive")
-	errProjectArchiveTooLarge  = errors.New("project archive exceeds size limit")
-	errArchiveImportConflict   = errors.New("archive import request id conflict")
+	errProjectBusy            = errors.New("project has active tasks")
+	errProjectConfirmMismatch = errors.New("confirm title does not match project title")
+	errInvalidProjectArchive  = errors.New("invalid project archive")
+	errProjectArchiveTooLarge = errors.New("project archive exceeds size limit")
+	errArchiveImportConflict  = errors.New("archive import request id conflict")
 )
 
 type ProjectDeletePreview struct {
@@ -1097,8 +1097,8 @@ func (s *Store) importProjectArchive(ctx context.Context, requestID string, pars
 			}
 			newRunID := rand.Text()
 			if _, err := tx.ExecContext(ctx, `INSERT INTO workflow_runs (run_id, project_id, workflow_key, status, revision, checkpoints, created_at, project_title)
-				VALUES (?, ?, ?, 'SUCCEEDED', 1, 0, ?, ?)`,
-				newRunID, newProjectID, wfKey, runCreatedAt, meta.Title); err != nil {
+				VALUES (?, ?, ?, ?, 1, 0, ?, ?)`,
+				newRunID, newProjectID, wfKey, workflowImported, runCreatedAt, meta.Title); err != nil {
 				return ProjectArchiveImportResult{}, err
 			}
 			for _, a := range runArtifacts {

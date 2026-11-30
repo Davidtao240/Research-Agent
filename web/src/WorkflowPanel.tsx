@@ -52,7 +52,7 @@ type RerunTarget = Omit<RerunWorkflowInput, 'requestId'>
 
 function canRerunStep(run: WorkflowRun, index: number) {
   const step = run.steps[index]
-  if (!step || isWorkflowActive(run) || run.status === 'CANCELLED') return false
+  if (!step || isWorkflowActive(run) || run.status === 'CANCELLED' || run.status === 'IMPORTED') return false
   if (step.key === 'contract' && (run.status === 'WAITING_TOPIC_CHOICE' || !run.topicChoice?.selectedNumber)) return false
   return (step.status === 'SUCCEEDED' || step.status === 'STALE' || step.status === 'SKIPPED')
     && run.steps.slice(0, index).every((preceding) => preceding.status === 'SUCCEEDED')
@@ -319,7 +319,7 @@ export function WorkflowPanel({ projectId, templateId, onManuscriptSaved, refres
   const manuscript = run?.steps.find((step) => step.key === 'manuscript' && step.status === 'SUCCEEDED')
   const cancelled = run?.status === 'CANCELLED'
   const completedWithSkip = run?.status === 'COMPLETED' && run.steps.some((step) => step.status === 'SKIPPED')
-  const canStart = snapshot !== null && (run === null || run.status === 'COMPLETED' || cancelled)
+  const canStart = snapshot !== null && (run === null || run.status === 'COMPLETED' || run.status === 'IMPORTED' || cancelled)
   const waiting = run?.status === 'WAITING_CHECKPOINT'
   const checkpointMessage = run?.confirmEachStep ? '核对已完成的成果后，确认运行下一步。'
     : run?.workflowKey === softwareRegistrationV2
