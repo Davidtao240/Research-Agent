@@ -302,8 +302,10 @@ export function Conversation({ projectId, defaultTurnMode = 'CHAT', autoFocus = 
     }
     const pdfQuotes: Record<string, PdfQuote> = Object.create(null)
     const wordQuotes: Record<string, WordQuote> = Object.create(null)
-    for (const { materialId, page, quote, sha256, wordQuote } of references) {
-      if (page !== undefined && quote !== undefined) pdfQuotes[materialId] = { page, text: quote, sha256 }
+    for (const { materialId, page, quote, sha256, wordQuote, renderedPdfSha256 } of references) {
+      if (page !== undefined && quote !== undefined) {
+        pdfQuotes[materialId] = { page, text: quote, sha256, ...(renderedPdfSha256 ? { renderedPdfSha256 } : {}) }
+      }
       if (wordQuote !== undefined) wordQuotes[materialId] = { text: wordQuote, sha256 }
     }
     const selections = manuscriptSelections.map(manuscriptSelectionInput)

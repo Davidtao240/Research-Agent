@@ -2,8 +2,10 @@ package workbench
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -227,4 +229,65 @@ func TestDocxPaginationRenderCacheRangeAndIsolation(t *testing.T) {
 			t.Fatalf("unexpected soffice response: %+v", resp)
 		}
 	})
+}
+
+func TestDocxRenderedPageQuoteInTurnReferences(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := context.Background()
+
+	project, _, err := store.createProject(ctx, createProjectInput{
+		RequestID:  "docx-page-quote-proj",
+		Title:      "DOCX 真分页按页引用验证",
+		TemplateID: "freeform",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mat, _, err := store.saveMaterial(ctx, project.ProjectID, "report.docx", strings.NewReader("PK\x03\x04fake-docx-bytes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	renderedDigest := strings.Repeat("c", 64)
+
+	quotes := map[string]pdfQuote{
+		mat.MaterialID: {
+			SHA256:            mat.SHA256,
+			Page:              3,
+			Text:              "第三页实验结论摘录",
+			RenderedPDFSHA256: renderedDigest,
+		},
+	}
+	if !validTurnReferences([]string{mat.MaterialID}, quotes) {
+		t.Fatalf("expected DOCX rendered page quote to pass validTurnReferences")
+	}
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	refs, err := resolveTurnReferences(ctx, tx, project.ProjectID, []string{mat.MaterialID}, quotes)
+	if err != nil {
+		t.Fatalf("resolveTurnReferences rejected DOCX page quote: %v", err)
+	}
+	if len(refs) != 1 || refs[0].Format != "word" || refs[0].Page != 3 ||
+		refs[0].Quote != "第三页实验结论摘录" || refs[0].RenderedPDFSHA256 != renderedDigest {
+		t.Fatalf("unexpected resolved DOCX page reference: %+v", refs)
+	}
+
+	// Mismatched DOCX version digest must be rejected.
+	badQuotes := map[string]pdfQuote{
+		mat.MaterialID: {
+			SHA256:            strings.Repeat("d", 64),
+			Page:              3,
+			Text:              "第三页实验结论摘录",
+			RenderedPDFSHA256: renderedDigest,
+		},
+	}
+	if _, err := resolveTurnReferences(ctx, tx, project.ProjectID, []string{mat.MaterialID}, badQuotes); !errors.Is(err, errInvalidTurnReference) {
+		t.Fatalf("expected errInvalidTurnReference on mismatched DOCX SHA-256, got %v", err)
+	}
 }

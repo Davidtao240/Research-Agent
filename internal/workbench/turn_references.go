@@ -21,19 +21,21 @@ const referenceExcerptBytes = 8 << 10
 var errInvalidTurnReference = errors.New("reference does not identify a readable material in this project")
 
 type TurnReference struct {
-	MaterialID string `json:"materialId"`
-	Name       string `json:"name"`
-	SHA256     string `json:"sha256"`
-	Format     string `json:"format,omitempty"`
-	Page       int    `json:"page,omitempty"`
-	Quote      string `json:"quote,omitempty"`
-	WordQuote  string `json:"wordQuote,omitempty"`
+	MaterialID        string `json:"materialId"`
+	Name              string `json:"name"`
+	SHA256            string `json:"sha256"`
+	Format            string `json:"format,omitempty"`
+	Page              int    `json:"page,omitempty"`
+	Quote             string `json:"quote,omitempty"`
+	WordQuote         string `json:"wordQuote,omitempty"`
+	RenderedPDFSHA256 string `json:"renderedPdfSha256,omitempty"`
 }
 
 type pdfQuote struct {
-	SHA256 string `json:"sha256"`
-	Page   int    `json:"page"`
-	Text   string `json:"text"`
+	SHA256            string `json:"sha256"`
+	Page              int    `json:"page"`
+	Text              string `json:"text"`
+	RenderedPDFSHA256 string `json:"renderedPdfSha256,omitempty"`
 }
 
 type wordQuote struct {
@@ -73,6 +75,14 @@ func validTurnReferences(ids []string, quotes map[string]pdfQuote) bool {
 		if _, err := hex.DecodeString(quote.SHA256); err != nil {
 			return false
 		}
+		if quote.RenderedPDFSHA256 != "" {
+			if len(quote.RenderedPDFSHA256) != 64 {
+				return false
+			}
+			if _, err := hex.DecodeString(quote.RenderedPDFSHA256); err != nil {
+				return false
+			}
+		}
 	}
 	return true
 }
@@ -92,10 +102,13 @@ func resolveTurnReferences(ctx context.Context, tx *sql.Tx, projectID string, id
 		}
 		ref.Format = materialFormat(ref.Name, kind)
 		if quote, selected := quotes[id]; selected {
-			if ref.Format != "pdf" || ref.SHA256 != quote.SHA256 {
+			if (ref.Format != "pdf" && ref.Format != "word") || ref.SHA256 != quote.SHA256 {
 				return nil, errInvalidTurnReference
 			}
-			ref.Page, ref.Quote = quote.Page, quote.Text
+			if ref.Format == "pdf" && quote.RenderedPDFSHA256 != "" {
+				return nil, errInvalidTurnReference
+			}
+			ref.Page, ref.Quote, ref.RenderedPDFSHA256 = quote.Page, quote.Text, quote.RenderedPDFSHA256
 		} else if kind != "text" && ref.Format != "word" {
 			return nil, errInvalidTurnReference
 		}

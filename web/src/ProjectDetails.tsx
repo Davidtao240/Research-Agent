@@ -321,8 +321,8 @@ export function ProjectDetails({
     })
   }
 
-  function addPdfQuote({ materialId, name, sha256 }: Material, page: number, quote: string) {
-    addReferenceQuote({ materialId, name, sha256, page, quote })
+  function addPdfQuote({ materialId, name, sha256 }: Material, page: number, quote: string, renderedPdfSha256?: string) {
+    addReferenceQuote({ materialId, name, sha256, page, quote, ...(renderedPdfSha256 ? { renderedPdfSha256 } : {}) })
   }
 
   function addWordQuote({ materialId, name, sha256 }: Material, wordQuote: string) {

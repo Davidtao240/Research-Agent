@@ -246,7 +246,7 @@ function DocxPagesPreviewContent({ projectId, material, quoteBlocked, onPdfQuote
   projectId: string
   material: Material
   quoteBlocked: boolean
-  onPdfQuote?: (page: number, text: string) => void
+  onPdfQuote?: (page: number, text: string, renderedPdfSha256: string) => void
 }) {
   const [status, setStatus] = useState<DocxPagesStatus>({ kind: 'loading' })
   const [attempt, setAttempt] = useState(0)
@@ -282,7 +282,8 @@ function DocxPagesPreviewContent({ projectId, material, quoteBlocked, onPdfQuote
         PDF SHA-256 <code title={receipt.pdfSha256}>{receipt.pdfSha256.slice(0, 8)}</code>
       </p>
       <PdfPreview url={`${receipt.pdfUrl}?sourceSha256=${encodeURIComponent(receipt.sourceSha256)}`}
-        quoteBlocked={quoteBlocked} onQuote={onPdfQuote} />
+        quoteBlocked={quoteBlocked}
+        onQuote={onPdfQuote && ((page, text) => onPdfQuote(page, text, receipt.pdfSha256))} />
     </div>
   )
 }
@@ -290,7 +291,7 @@ function DocxPagesPreviewContent({ projectId, material, quoteBlocked, onPdfQuote
 interface MaterialPanelProps {
   projectId: string
   onReference?: (material: Material) => void
-  onPdfQuote?: (material: Material, page: number, text: string) => void
+  onPdfQuote?: (material: Material, page: number, text: string, renderedPdfSha256?: string) => void
   onWordQuote?: (material: Material, text: string) => void
   references?: readonly TurnReference[]
   allowSoftwareFolder?: boolean
@@ -650,7 +651,7 @@ export function MaterialPanel({ projectId, onReference, onPdfQuote, onWordQuote,
               {isWord && <div className="material-preview" id={docxPagesRegion} hidden={!isDocxPagesOpen}>
                 {isDocxPagesOpen && <DocxPagesPreviewContent projectId={projectId} material={material}
                   quoteBlocked={atLimit}
-                  onPdfQuote={onPdfQuote && ((page, text) => onPdfQuote(material, page, text))} />}
+                  onPdfQuote={onPdfQuote && ((page, text, renderedPdfSha256) => onPdfQuote(material, page, text, renderedPdfSha256))} />}
               </div>}
               {canPreview && <div className="material-preview" id={previewRegion} hidden={!isOpen}>
                 {isOpen && (isPdf ? (

@@ -23,8 +23,13 @@ export interface ConversationModelOption {
   reasoningEffort?: string
 }
 
-export type TurnReference = Pick<Material, 'materialId' | 'name' | 'sha256'> & { page?: number; quote?: string; wordQuote?: string }
-export type PdfQuote = { sha256: string; page: number; text: string }
+export type TurnReference = Pick<Material, 'materialId' | 'name' | 'sha256'> & {
+  page?: number
+  quote?: string
+  wordQuote?: string
+  renderedPdfSha256?: string
+}
+export type PdfQuote = { sha256: string; page: number; text: string; renderedPdfSha256?: string }
 export type WordQuote = { sha256: string; text: string }
 export type ManuscriptSelectionInput = Pick<FileRecord, 'versionId'> & Pick<SelectionEditRange, 'startByte' | 'endByte'>
 export type ManuscriptSelection = ManuscriptSelectionInput & Pick<FileRecord, 'path' | 'sha256'> & Pick<SelectionEditRange, 'text'>
@@ -185,6 +190,7 @@ export function isPdfQuotes(value: unknown, ids: string[] = []): value is Record
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   return Object.entries(value).every(([id, quote]: [string, Partial<PdfQuote> | null]) =>
     ids.includes(id) && !!quote && typeof quote.sha256 === 'string' && /^[0-9a-f]{64}$/.test(quote.sha256)
+    && (quote.renderedPdfSha256 === undefined || (typeof quote.renderedPdfSha256 === 'string' && /^[0-9a-f]{64}$/.test(quote.renderedPdfSha256)))
     && isPdfExcerpt(quote.page, quote.text))
 }
 
@@ -207,9 +213,10 @@ function isTurnReference(value: unknown): value is TurnReference {
   const reference = value as Partial<TurnReference> | null
   if (!reference || !isProposedTaskId(reference.materialId)
     || typeof reference.name !== 'string' || typeof reference.sha256 !== 'string') return false
-  const { page, quote, wordQuote, sha256 } = reference
+  const { page, quote, wordQuote, sha256, renderedPdfSha256 } = reference
+  if (renderedPdfSha256 !== undefined && (typeof renderedPdfSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(renderedPdfSha256))) return false
   if (page !== undefined || quote !== undefined) return wordQuote === undefined && isPdfExcerpt(page, quote)
-  return wordQuote === undefined || isWordQuote(sha256, wordQuote)
+  return renderedPdfSha256 === undefined && (wordQuote === undefined || isWordQuote(sha256, wordQuote))
 }
 
 export function isTurnReferences(value: unknown): value is TurnReference[] {
