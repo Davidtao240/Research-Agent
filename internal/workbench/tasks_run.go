@@ -171,6 +171,23 @@ func (s *Store) drainTaskQueue(projectID string, worker *taskWorker, model *infe
 		if errors.Is(err, errReviewModelConnection) || errors.Is(err, errEditModelConnection) {
 			message = err.Error()
 		}
+		if errors.Is(err, errModelRunBudgetExceeded) {
+			status, message = taskInterrupted, modelRunBudgetMessage
+			switch {
+			case task.workflowRunID != "":
+				message += "可从本步骤继续。"
+			case task.automaticReview:
+				message += "可从已保存的审稿进度重试。"
+			case task.reviewVersionID != "" || task.findingRecheck || task.Kind == imageReviewTask || task.Kind == imageGenerationTask:
+				message += "可重试此操作。"
+			case !task.selectionEdit || task.SourceTurnID != "":
+				status = taskProposed
+				message += "请重新确认此任务。"
+			default:
+				message += "请重新提交修改请求。"
+			}
+			result.modelBudgetBlocked = true
+		}
 		stop()
 		saveCtx, stopSave := context.WithTimeout(context.Background(), taskDBLimit)
 		err = s.finishTask(saveCtx, projectID, task, status, message, result)
@@ -202,15 +219,19 @@ func (workers *taskWorkers) close() {
 }
 
 type taskResult struct {
-	markdown         string
-	jsonArtifact     string
-	imageMaterial    Material
-	findings         []reviewFinding
-	topicData        string
-	reviewStopReason string
+	markdown           string
+	jsonArtifact       string
+	imageMaterial      Material
+	findings           []reviewFinding
+	topicData          string
+	reviewStopReason   string
+	modelBudgetBlocked bool
 }
 
 func (s *Store) generateTaskResult(ctx context.Context, model *inference.Client, projectID string, task Task) (taskResult, error) {
+	model = model.WithBeforeDispatch(func(ctx context.Context) error {
+		return s.recordModelDispatch(ctx, projectID, task.TaskID, "")
+	})
 	switch task.Kind {
 	case imageReviewTask:
 		return s.runImageReview(ctx, model, projectID, task)

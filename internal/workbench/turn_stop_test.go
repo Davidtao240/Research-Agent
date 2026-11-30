@@ -122,6 +122,11 @@ func TestStopConversationPreservesPartialReplyAndAllowsNextTurn(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("the upstream stream context was not cancelled")
 	}
+	var budget Project
+	request(http.MethodGet, base, "", http.StatusOK, &budget)
+	if budget.ModelRunsUsed != 1 || calls.Load() != 1 {
+		t.Fatalf("stopping a dispatched request lost its charge: used %d, upstream received %d", budget.ModelRunsUsed, calls.Load())
+	}
 	for _, operation := range []struct{ path, body string }{{turnPath + "/stop", ""}, {base + "/turns", ask}} {
 		var replayed Turn
 		request(http.MethodPost, operation.path, operation.body, http.StatusOK, &replayed)

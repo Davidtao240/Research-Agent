@@ -123,6 +123,19 @@ func TestAutomaticReviewResumesSavedRoundAndPreservesOriginal(t *testing.T) {
 		Revision, MaxRounds, TargetScore                           int
 		Rounds                                                     []round
 	}
+	setLimit := func(revision, limit int) {
+		t.Helper()
+		request(http.MethodPatch, projectPath, fmt.Sprintf(`{"requestId":"limit-%d","expectedRevision":%d,"maxModelRuns":%d}`, limit, revision, limit), http.StatusOK, nil)
+	}
+	assertUsage := func(want int) {
+		t.Helper()
+		var current Project
+		request(http.MethodGet, projectPath, "", http.StatusOK, &current)
+		if current.ModelRunsUsed != want || calls.Load() != int32(want) {
+			t.Fatalf("used %d, upstream received %d, want %d", current.ModelRunsUsed, calls.Load(), want)
+		}
+	}
+	setLimit(1, 2)
 	start := fmt.Sprintf(`{"requestId":"review","target":%q,"maxRounds":3,"targetScore":6}`, target)
 	var started, replayed review
 	request(http.MethodPost, base, start, http.StatusAccepted, &started)
@@ -153,6 +166,7 @@ func TestAutomaticReviewResumesSavedRoundAndPreservesOriginal(t *testing.T) {
 		len(failed.Rounds[0].Findings) != 1 || failed.Rounds[0].Findings[0].Line != 2 || calls.Load() != 2 {
 		t.Fatalf("truncated revision lost the saved round: %+v, calls=%d", failed, calls.Load())
 	}
+	assertUsage(2)
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -173,8 +187,20 @@ func TestAutomaticReviewResumesSavedRoundAndPreservesOriginal(t *testing.T) {
 		t.Fatalf("unexpected retry error: %s", response.Body)
 	}
 	handler = restoredHandler
+	request(http.MethodPost, detail+"/retry", retry, http.StatusTooManyRequests, nil)
+	assertUsage(2)
+	setLimit(2, 3)
+	request(http.MethodPost, detail+"/retry", retry, http.StatusAccepted, nil)
+	interrupted := waitFor(taskInterrupted)
+	if len(interrupted.Rounds) != 1 || interrupted.Rounds[0].VersionID != restored.Rounds[0].VersionID {
+		t.Fatalf("budget interruption lost the saved round: %+v", interrupted)
+	}
+	assertUsage(3)
+	setLimit(3, 4)
+	retry = fmt.Sprintf(`{"requestId":"retry-after-limit","expectedRevision":%d}`, interrupted.Revision)
 	request(http.MethodPost, detail+"/retry", retry, http.StatusAccepted, nil)
 	completed := waitFor(taskSucceeded)
+	assertUsage(4)
 	if completed.ReviewID != started.ReviewID || completed.Target != target || completed.SourceSHA256 != file.SHA256 ||
 		completed.MaxRounds != 3 || completed.TargetScore != 6 || completed.StopReason != "TARGET_MET" || completed.Report == "" ||
 		len(completed.Rounds) != 2 || completed.Rounds[0].Score != 5 || completed.Rounds[1].Score != 7 || calls.Load() != 4 {

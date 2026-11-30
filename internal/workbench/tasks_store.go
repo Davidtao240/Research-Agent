@@ -344,7 +344,7 @@ func (s *Store) applyTaskRequest(ctx context.Context, req taskRequest, modelConf
 				}
 			}
 			message = ""
-			if task.selectionEdit {
+			if task.selectionEdit && model.Model == "" {
 				model = req.editModel
 			}
 		}
@@ -499,7 +499,11 @@ func (s *Store) finishTask(ctx context.Context, projectID string, task Task, sta
 		}
 	}
 	if task.workflowRunID != "" {
-		if err := finishWorkflowStep(ctx, tx, projectID, task, status); err != nil {
+		workflowStatus := status
+		if status == taskInterrupted && result.modelBudgetBlocked {
+			workflowStatus = workflowPaused
+		}
+		if err := finishWorkflowStep(ctx, tx, projectID, task, workflowStatus); err != nil {
 			return err
 		}
 	}

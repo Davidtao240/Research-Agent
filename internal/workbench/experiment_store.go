@@ -695,6 +695,11 @@ func enqueueWorkflowStep(ctx context.Context, tx *sql.Tx, projectID, runID strin
 
 func finishWorkflowStep(ctx context.Context, tx *sql.Tx, projectID string, task Task, status string) error {
 	stepStatus := status
+	// The task records interruption, while the run pauses at the same step.
+	pausedByBudget := status == workflowPaused
+	if pausedByBudget {
+		stepStatus = taskInterrupted
+	}
 	completedStep := task.workflowStep
 	step := task.workflowStep
 	var stages []workflowStage
@@ -741,7 +746,6 @@ func finishWorkflowStep(ctx context.Context, tx *sql.Tx, projectID string, task 
 			step = nextStep
 		}
 	}
-	pausedByBudget := false
 	if status == taskQueued && stages[step].prompt != "" {
 		if err := checkProjectModelRunBudget(ctx, tx, projectID); errors.Is(err, errModelRunBudgetExceeded) {
 			status = workflowPaused

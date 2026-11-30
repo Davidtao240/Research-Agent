@@ -328,7 +328,7 @@ func TestTemplatesExpansionProjectBudgetAndMigrationV66(t *testing.T) {
 	}
 
 	var observedMaxTokens atomic.Int64
-	model, _ := startFixtureModelServer(t, func(call int, body []byte) (int, string) {
+	model, modelCalls := startFixtureModelServer(t, func(call int, body []byte) (int, string) {
 		var payload struct {
 			MaxTokens int `json:"max_tokens"`
 		}
@@ -431,7 +431,13 @@ func TestTemplatesExpansionProjectBudgetAndMigrationV66(t *testing.T) {
 	callAPI(http.MethodPost, projectsPath+"/p-v63/workflow",
 		`{"requestId":"wf-ok","checkpoints":true}`, http.StatusCreated, nil)
 
-	// 验证 v66 备份与恢复保留技术上限
+	// 先等模型实际调用完成，再验证备份与恢复保留技术上限和累计次数。
+	store.turns.wg.Wait()
+	store.tasks.wg.Wait()
+	callAPI(http.MethodGet, projectsPath+"/p-v63", "", http.StatusOK, &inspected)
+	if inspected.ModelRunsUsed < 2 || inspected.ModelRunsUsed != int(modelCalls.Load()) {
+		t.Fatalf("usage before backup = %d, upstream received %d", inspected.ModelRunsUsed, modelCalls.Load())
+	}
 	stage := t.TempDir()
 	var archive bytes.Buffer
 	if err := store.writeWorkspaceBackup(ctx, stage, &archive); err != nil {
@@ -451,7 +457,7 @@ func TestTemplatesExpansionProjectBudgetAndMigrationV66(t *testing.T) {
 	}
 	defer restored.Close()
 	got, err := restored.getProject(ctx, "p-v63")
-	if err != nil || got.MaxModelRuns != 5 || got.MaxOutputTokens != 512 || got.ModelRunsUsed < 2 {
+	if err != nil || got.MaxModelRuns != 5 || got.MaxOutputTokens != 512 || got.ModelRunsUsed != inspected.ModelRunsUsed {
 		t.Fatalf("restored v66 project lost technical limits or usage: %+v (%v)", got, err)
 	}
 }

@@ -70,19 +70,17 @@ var (
 	errModelRunBudgetExceeded = errors.New("project model run budget exceeded")
 )
 
-type projectBudgetQuery interface {
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-}
-
-func projectModelRunsUsed(ctx context.Context, db projectBudgetQuery, projectID string) (int, error) {
+// estimateLegacyModelRuns is only used once when upgrading a database without dispatch records.
+func estimateLegacyModelRuns(ctx context.Context, tx *sql.Tx, projectID string) (int, error) {
 	var turnsCount int
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM turns WHERE project_id = ?`, projectID).Scan(&turnsCount); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM turns WHERE project_id = ?`, projectID).Scan(&turnsCount); err != nil {
 		return 0, err
 	}
-	rows, err := db.QueryContext(ctx, `SELECT w.workflow_key, w.options_json, t.workflow_step
+	rows, err := tx.QueryContext(ctx, `SELECT w.workflow_key, w.options_json, t.workflow_step
 		FROM tasks t JOIN workflow_runs w ON w.run_id = t.workflow_run_id
-		WHERE t.project_id = ? AND t.workflow_source_version_id IS NULL`, projectID)
+		WHERE t.project_id = ? AND t.workflow_source_version_id IS NULL
+		AND w.status NOT IN ('IMPORTED', 'SUCCEEDED') AND t.status NOT IN ('QUEUED', 'PROPOSED')
+		AND NOT (t.status = 'CANCELLED' AND t.revision <= 2)`, projectID)
 	if err != nil {
 		return 0, err
 	}
@@ -104,33 +102,15 @@ func projectModelRunsUsed(ctx context.Context, db projectBudgetQuery, projectID 
 	}
 	rows.Close()
 	var otherTasksCount int
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks
 		WHERE project_id = ? AND workflow_run_id IS NULL
 		AND kind NOT IN (?, ?)
-		AND status <> ?
-		AND NOT (status = ? AND queued_seq IS NULL)`,
-		projectID, manuscriptCheckTask, experimentComparisonTask, taskProposed, taskCancelled).Scan(&otherTasksCount); err != nil {
+		AND status NOT IN ('PROPOSED', 'QUEUED')
+		AND NOT (status = 'CANCELLED' AND (queued_seq IS NULL OR revision <= 2))`,
+		projectID, manuscriptCheckTask, experimentComparisonTask).Scan(&otherTasksCount); err != nil {
 		return 0, err
 	}
 	return turnsCount + workflowModelSteps + otherTasksCount, nil
-}
-
-func checkProjectModelRunBudget(ctx context.Context, db projectBudgetQuery, projectID string) error {
-	var maxRuns int
-	if err := db.QueryRowContext(ctx, `SELECT max_model_runs FROM projects WHERE project_id = ?`, projectID).Scan(&maxRuns); err != nil {
-		return err
-	}
-	if maxRuns <= 0 {
-		return nil
-	}
-	used, err := projectModelRunsUsed(ctx, db, projectID)
-	if err != nil {
-		return err
-	}
-	if used >= maxRuns {
-		return errModelRunBudgetExceeded
-	}
-	return nil
 }
 
 func validProjectTitle(title string) bool {

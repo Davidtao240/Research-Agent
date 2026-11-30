@@ -45,6 +45,7 @@ type Client struct {
 	apiKey          string
 	reasoningEffort string
 	maxOutputTokens int
+	beforeDispatch  func(context.Context) error
 	http            *http.Client
 }
 
@@ -95,6 +96,32 @@ func (c *Client) WithMaxOutputTokens(tokens int) *Client {
 	selected := *c
 	selected.maxOutputTokens = tokens
 	return &selected
+}
+
+// WithBeforeDispatch returns a copy whose hook runs once before each model HTTP request.
+// A hook error prevents dispatch and is returned to the caller.
+func (c *Client) WithBeforeDispatch(hook func(context.Context) error) *Client {
+	if c == nil {
+		return nil
+	}
+	selected := *c
+	selected.beforeDispatch = hook
+	return &selected
+}
+
+// authorizeDispatch is the last local step before handing a request to the transport.
+// Once authorized, provider failures and cancellations do not refund the attempt.
+func (c *Client) authorizeDispatch(req *http.Request) error {
+	// Prevent net/http from replaying a request body after dispatch.
+	req.GetBody = nil
+	ctx := req.Context()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.beforeDispatch != nil {
+		return c.beforeDispatch(ctx)
+	}
+	return nil
 }
 
 // ConnectionFingerprint identifies the configured endpoint without storing its address or credentials.
@@ -180,6 +207,9 @@ func (c *Client) sendStream(ctx context.Context, payload chatRequest, toolName s
 	req.Header.Set("Accept", "text/event-stream")
 	if c.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+	if err := c.authorizeDispatch(req); err != nil {
+		return nil, err
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {

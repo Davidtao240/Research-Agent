@@ -35,12 +35,13 @@ func (c *Client) GeneratePNG(ctx context.Context, prompt, size, quality string) 
 	if err != nil {
 		return nil, errors.New("无法创建图像生成请求")
 	}
-	// Prevent net/http from replaying a generation POST after dispatch.
-	req.GetBody = nil
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	if c.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+	if err := c.authorizeDispatch(req); err != nil {
+		return nil, err
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {

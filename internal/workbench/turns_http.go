@@ -110,6 +110,8 @@ func (c conversation) reply(ctx context.Context, model *inference.Client, projec
 	} else if generateErr != nil {
 		event.Status = "FAILED"
 		switch {
+		case errors.Is(generateErr, errModelRunBudgetExceeded):
+			event.Message = modelRunBudgetMessage + "请重新发送本轮消息。"
 		case errors.Is(generateErr, errMaterialNotText):
 			event.Message = "无法读取引用资料的正文。请在资料预览中核对后重新发送。"
 		case errors.Is(generateErr, errInvalidTaskProposal):
@@ -137,6 +139,9 @@ func (c conversation) reply(ctx context.Context, model *inference.Client, projec
 }
 
 func (c conversation) generate(ctx context.Context, model *inference.Client, project Project, turn Turn) (turnProposal, error) {
+	model = model.WithBeforeDispatch(func(ctx context.Context) error {
+		return c.store.recordModelDispatch(ctx, project.ProjectID, "", turn.TurnID)
+	})
 	if project.MaxOutputTokens > 0 {
 		model = model.WithMaxOutputTokens(project.MaxOutputTokens)
 	}
