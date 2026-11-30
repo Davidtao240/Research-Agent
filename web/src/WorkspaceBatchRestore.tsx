@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { errorMessage } from './projects'
-import { executeBatchRestore, listFiles, listVersions, previewBatchRestore } from './workspace'
+import { executeBatchRestore, listBatchRestoreReceipts, listFiles, listVersions, previewBatchRestore } from './workspace'
 import type { BatchRestorePreviewItem, BatchRestoreResult, FileRecord } from './workspace'
 
 const versionDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium' })
@@ -23,6 +23,7 @@ export function WorkspaceBatchRestore({ projectId, onRestored }: {
   const [entries, setEntries] = useState<FileEntry[]>([])
   const [preview, setPreview] = useState<BatchRestorePreviewItem[]>([])
   const [receipt, setReceipt] = useState<BatchRestoreResult | null>(null)
+  const [persistedReceipts, setPersistedReceipts] = useState<BatchRestoreResult[]>([])
   const [busy, setBusy] = useState<'preview' | 'restore' | 'rollback' | null>(null)
   const [error, setError] = useState('')
   const activeReq = useRef<AbortController | null>(null)
@@ -37,7 +38,10 @@ export function WorkspaceBatchRestore({ projectId, onRestored }: {
     setError('')
     void (async () => {
       try {
-        const page = await listFiles(projectId, signal)
+        const [page, receiptsRes] = await Promise.all([
+          listFiles(projectId, signal),
+          listBatchRestoreReceipts(projectId, signal).catch(() => ({ items: [] as BatchRestoreResult[] })),
+        ])
         if (controller.signal.aborted) return
         const files = page.items.slice(0, 24)
         const loaded = await Promise.all(files.map(async (file) => {
@@ -53,6 +57,7 @@ export function WorkspaceBatchRestore({ projectId, onRestored }: {
         }))
         if (!controller.signal.aborted) {
           setEntries(loaded)
+          setPersistedReceipts(receiptsRes.items)
         }
       } catch (cause) {
         if (!controller.signal.aborted) setError(errorMessage(cause))
@@ -102,6 +107,7 @@ export function WorkspaceBatchRestore({ projectId, onRestored }: {
           path: item.path,
           targetVersionId: item.targetVersionId,
           expectedCurrentSha256: item.currentSha256,
+          expectedCurrentVersionId: item.currentVersionId,
         })),
         signal,
       )
@@ -119,16 +125,16 @@ export function WorkspaceBatchRestore({ projectId, onRestored }: {
     }
   }
 
-  async function rollbackToBeforeSnapshots() {
-    if (!receipt || !receipt.beforeSnapshots.length || busy) return
+  async function rollbackToBeforeSnapshots(targetReceipt: BatchRestoreResult | null = receipt) {
+    if (!targetReceipt || !targetReceipt.beforeSnapshots.length || busy) return
     const controller = new AbortController()
     activeReq.current = controller
     setBusy('rollback')
     setError('')
     try {
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)])
-      const restoredByPath = new Map(receipt.restoredFiles.map((file) => [file.path, file]))
-      const items = receipt.beforeSnapshots
+      const restoredByPath = new Map(targetReceipt.restoredFiles.map((file) => [file.path, file]))
+      const items = targetReceipt.beforeSnapshots
         .map((snap) => {
           const current = restoredByPath.get(snap.path)
           return current ? {
@@ -138,7 +144,12 @@ export function WorkspaceBatchRestore({ projectId, onRestored }: {
           } : null
         })
         .filter((item): item is NonNullable<typeof item> => item !== null)
-      const rolledBack = await executeBatchRestore(projectId, items, signal)
+      const rolledBack = await executeBatchRestore(
+        projectId,
+        items,
+        signal,
+        targetReceipt.requestId ? { rollbackOf: targetReceipt.requestId } : undefined,
+      )
       if (!controller.signal.aborted) {
         setReceipt(rolledBack)
         setReloadTick((v) => v + 1)
@@ -282,12 +293,38 @@ export function WorkspaceBatchRestore({ projectId, onRestored }: {
               <button
                 className="button outline"
                 type="button"
-                disabled={!!busy}
-                onClick={() => void rollbackToBeforeSnapshots()}
+                disabled={!!busy || !!receipt.rolledBack}
+                onClick={() => void rollbackToBeforeSnapshots(receipt)}
               >
-                {busy === 'rollback' ? '正在回滚…' : '回滚到恢复前快照'}
+                {busy === 'rollback' ? '正在回滚…' : receipt.rolledBack ? '已回滚' : '回滚到恢复前快照'}
               </button>
             </div>
+          </div>
+        )}
+        {persistedReceipts.length > 0 && (
+          <div className="workspace-check-report" role="region" aria-label="已持久化整段恢复回执">
+            <h5>历史恢复回执（{persistedReceipts.length} 条，刷新或重启后可继续回滚）</h5>
+            <ul className="workspace-diagnostic-list" role="list">
+              {persistedReceipts.slice(0, 8).map((item, idx) => (
+                <li key={item.restoreId ?? item.requestId ?? idx}>
+                  <span className="workspace-note">
+                    {item.createdAt ? versionDate.format(new Date(item.createdAt)) : '已持久化回执'} · {item.beforeSnapshots.length} 个文件
+                    {item.rollbackOf ? '（回滚记录）' : ''}
+                    {item.rolledBack ? ' · 已回滚' : ''}
+                  </span>
+                  {!item.rolledBack && item.beforeSnapshots.length > 0 && (
+                    <button
+                      className="button outline"
+                      type="button"
+                      disabled={!!busy}
+                      onClick={() => void rollbackToBeforeSnapshots(item)}
+                    >
+                      {busy === 'rollback' ? '正在回滚…' : '按此回执回滚'}
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ul>
           </div>
         )}
       </div>
