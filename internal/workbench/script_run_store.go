@@ -77,6 +77,7 @@ const (
 	scriptPhaseInterrupted = "已中断"
 
 	scriptRunnerKind            = "python-isolated"
+	scriptTrustBoundary         = "trusted_deployment_python"
 	defaultScriptTimeoutSeconds = 10
 	minScriptTimeoutSeconds     = 1
 	maxScriptTimeoutSeconds     = 30
@@ -113,6 +114,7 @@ var (
 
 type ScriptRunLimits struct {
 	Runner              string `json:"runner"`
+	TrustBoundary       string `json:"trustBoundary"`
 	NetworkAccess       bool   `json:"networkAccess"`
 	MinTimeoutSeconds   int    `json:"minTimeoutSeconds"`
 	MaxTimeoutSeconds   int    `json:"maxTimeoutSeconds"`
@@ -128,6 +130,7 @@ type ScriptRunLimits struct {
 func defaultScriptRunLimits() ScriptRunLimits {
 	return ScriptRunLimits{
 		Runner:              scriptRunnerKind,
+		TrustBoundary:       scriptTrustBoundary,
 		NetworkAccess:       false,
 		MinTimeoutSeconds:   minScriptTimeoutSeconds,
 		MaxTimeoutSeconds:   maxScriptTimeoutSeconds,
@@ -157,6 +160,7 @@ type ScriptRun struct {
 	InputVersionID     string              `json:"inputVersionId,omitempty"`
 	InputPath          string              `json:"inputPath,omitempty"`
 	InputSHA256        string              `json:"inputSha256,omitempty"`
+	TrustBoundary      string              `json:"trustBoundary"`
 	TimeoutSeconds     int                 `json:"timeoutSeconds"`
 	MaxOutputFiles     int                 `json:"maxOutputFiles"`
 	MaxOutputFileBytes int                 `json:"maxOutputFileBytes"`
@@ -222,6 +226,7 @@ func scanScriptRun(row interface{ Scan(...any) error }) (ScriptRun, error) {
 	}
 	run.StdoutTruncated = stdoutTruncated != 0
 	run.StderrTruncated = stderrTruncated != 0
+	run.TrustBoundary = scriptTrustBoundary
 	run.MaxOutputFiles = maxScriptOutputFiles
 	run.MaxOutputFileBytes = maxScriptOutputFileBytes
 	run.MaxLogBytes = maxScriptLogBytes
@@ -390,6 +395,9 @@ func (s *Store) createScriptRun(ctx context.Context, projectID string, input cre
 }
 
 func (s *Store) publishScriptRunArtifact(ctx context.Context, projectID, runID, name, expectedSHA256 string) (WorkspaceFile, error) {
+	if !validScriptArtifactName(name) {
+		return WorkspaceFile{}, errScriptArtifactNotFound
+	}
 	expectedSHA256 = strings.ToLower(strings.TrimSpace(expectedSHA256))
 	run, err := s.getScriptRun(ctx, projectID, runID)
 	if err != nil {
@@ -418,7 +426,8 @@ func (s *Store) publishScriptRunArtifact(ctx context.Context, projectID, runID, 
 	if err != nil {
 		return WorkspaceFile{}, err
 	}
-	if manifestItem.SHA256 != expectedSHA256 || dbSHA256 != expectedSHA256 || dbSize != manifestItem.Size {
+	if manifestItem.SHA256 != expectedSHA256 || dbSHA256 != expectedSHA256 || dbSize != manifestItem.Size ||
+		manifestItem.Size < 0 || manifestItem.Size > maxScriptOutputFileBytes {
 		return WorkspaceFile{}, errScriptArtifactDigestMismatch
 	}
 	data, err := s.readObject(expectedSHA256)
@@ -430,7 +439,7 @@ func (s *Store) publishScriptRunArtifact(ctx context.Context, projectID, runID, 
 	}
 	sum := sha256.Sum256(data)
 	actualDigest := hex.EncodeToString(sum[:])
-	if len(data) != manifestItem.Size || actualDigest != expectedSHA256 || !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
+	if len(data) != manifestItem.Size || len(data) > maxScriptOutputFileBytes || actualDigest != expectedSHA256 || !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
 		return WorkspaceFile{}, errScriptArtifactDigestMismatch
 	}
 	targetPath := "scripts/" + run.RunID + "/" + name

@@ -207,6 +207,7 @@ func (s *Store) executeScriptRun(cancelCtx context.Context, worker *scriptWorker
 	defer stopTimeout()
 
 	cmd := exec.CommandContext(runCtx, pythonExecutable, "-I", "-B", "-X", "utf8", "-c", restrictedScriptBootstrap, scriptPath)
+	configureScriptProcess(cmd)
 	cmd.Dir = sandboxDir
 	cmd.Env = restrictedScriptEnv(os.Environ(), tmpDir, outputDir, inputFilePath)
 	cmd.WaitDelay = 2 * time.Second
@@ -256,7 +257,7 @@ func (s *Store) executeScriptRun(cancelCtx context.Context, worker *scriptWorker
 		return
 	}
 
-	artifacts, err := s.collectScriptArtifacts(run.RunID, outputDir)
+	artifacts, err := s.collectScriptArtifacts(run.RunID, sandboxDir, outputDir)
 	if err != nil {
 		zero := 0
 		s.finalizeScriptRunTerminal(run.RunID, scriptStatusFailed, scriptPhaseFailed, &zero,
@@ -269,6 +270,12 @@ func (s *Store) executeScriptRun(cancelCtx context.Context, worker *scriptWorker
 }
 
 func (s *Store) prepareScriptSandbox(sandboxDir string, run ScriptRun) (scriptPath, inputPath, outputDir, tmpDir string, err error) {
+	if !validWorkspacePath(run.ScriptPath) {
+		return "", "", "", "", errors.New("脚本工作区路径不符合安全规范。")
+	}
+	if run.InputVersionID != "" && !validWorkspacePath(run.InputPath) {
+		return "", "", "", "", errors.New("输入文件工作区路径不符合安全规范。")
+	}
 	inputsDir := filepath.Join(sandboxDir, "inputs")
 	outputDir = filepath.Join(sandboxDir, "outputs")
 	tmpDir = filepath.Join(sandboxDir, "tmp")
@@ -285,6 +292,9 @@ func (s *Store) prepareScriptSandbox(sandboxDir string, run ScriptRun) (scriptPa
 		return "", "", "", "", errors.New("脚本版本摘要或大小校验失败。")
 	}
 	scriptPath = filepath.Join(sandboxDir, "script.py")
+	if !isPathWithinDir(sandboxDir, scriptPath) {
+		return "", "", "", "", errors.New("沙箱脚本路径越界。")
+	}
 	if err := os.WriteFile(scriptPath, scriptBytes, 0o400); err != nil {
 		return "", "", "", "", errors.New("无法写入沙箱脚本文件。")
 	}
@@ -298,6 +308,9 @@ func (s *Store) prepareScriptSandbox(sandboxDir string, run ScriptRun) (scriptPa
 		}
 		safeName := safeSandboxFilename(path.Base(run.InputPath))
 		inputPath = filepath.Join(inputsDir, safeName)
+		if !isPathWithinDir(inputsDir, inputPath) {
+			return "", "", "", "", errors.New("沙箱输入路径越界。")
+		}
 		if err := os.WriteFile(inputPath, inputBytes, 0o400); err != nil {
 			return "", "", "", "", errors.New("无法写入沙箱输入文件。")
 		}
@@ -343,8 +356,36 @@ func restrictedScriptEnv(parent []string, tmpDir, outputDir, inputPath string) [
 	return env
 }
 
-func (s *Store) collectScriptArtifacts(runID, outputDir string) ([]ScriptRunArtifact, error) {
-	entries, err := os.ReadDir(outputDir)
+func isPathWithinDir(baseDir, targetPath string) bool {
+	rel, err := filepath.Rel(baseDir, targetPath)
+	if err != nil || rel == "" || rel == "." || rel == ".." || filepath.IsAbs(rel) {
+		return false
+	}
+	return !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func (s *Store) collectScriptArtifacts(runID, sandboxDir, outputDir string) ([]ScriptRunArtifact, error) {
+	outInfo, err := os.Lstat(outputDir)
+	if err != nil {
+		return nil, errors.New("无法扫描产物输出目录。")
+	}
+	if outInfo.Mode()&os.ModeSymlink != 0 || !outInfo.IsDir() {
+		return nil, errors.New("产物输出目录已被篡改或为符号链接，已拒绝采集。")
+	}
+	realSandbox, err := filepath.EvalSymlinks(sandboxDir)
+	if err != nil {
+		return nil, errors.New("无法解析沙箱根目录。")
+	}
+	realOutputDir, err := filepath.EvalSymlinks(outputDir)
+	if err != nil {
+		return nil, errors.New("无法解析产物输出目录。")
+	}
+	expectedOutputDir := filepath.Join(realSandbox, "outputs")
+	if realOutputDir != expectedOutputDir || !isPathWithinDir(realSandbox, realOutputDir) {
+		return nil, errors.New("产物输出目录越出本次运行沙箱边界，已拒绝采集。")
+	}
+
+	entries, err := os.ReadDir(realOutputDir)
 	if err != nil {
 		return nil, errors.New("无法扫描产物输出目录。")
 	}
@@ -363,20 +404,32 @@ func (s *Store) collectScriptArtifacts(runID, outputDir string) ([]ScriptRunArti
 		if !validScriptArtifactName(name) || !validWorkspacePath("scripts/"+runID+"/"+name) {
 			return nil, fmt.Errorf("产物文件名 %q 不符合安全规范。", name)
 		}
-		fullPath := filepath.Join(outputDir, name)
+		fullPath := filepath.Join(realOutputDir, name)
 		info, err := os.Lstat(fullPath)
 		if err != nil {
 			return nil, errors.New("无法读取产物文件信息。")
 		}
-		if !info.Mode().IsRegular() {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 			return nil, fmt.Errorf("产物 %q 不是单层常规文件，已拒绝采集。", name)
+		}
+		realFile, err := filepath.EvalSymlinks(fullPath)
+		if err != nil || filepath.Dir(realFile) != realOutputDir || !isPathWithinDir(realOutputDir, realFile) {
+			return nil, fmt.Errorf("产物 %q 路径越出沙箱输出目录，已拒绝采集。", name)
 		}
 		if info.Size() > maxScriptOutputFileBytes {
 			return nil, fmt.Errorf("产物 %q 超过单份 512 KiB 上限。", name)
 		}
-		file, err := os.OpenInRoot(outputDir, name)
+		file, err := os.OpenInRoot(realOutputDir, name)
 		if err != nil {
 			return nil, fmt.Errorf("无法安全打开产物 %q。", name)
+		}
+		fileInfo, statErr := file.Stat()
+		if statErr != nil || !fileInfo.Mode().IsRegular() || fileInfo.Size() > maxScriptOutputFileBytes {
+			_ = file.Close()
+			if statErr == nil && fileInfo.Size() > maxScriptOutputFileBytes {
+				return nil, fmt.Errorf("产物 %q 超过单份 512 KiB 上限。", name)
+			}
+			return nil, fmt.Errorf("产物 %q 不是单层常规文件，已拒绝采集。", name)
 		}
 		data, readErr := io.ReadAll(io.LimitReader(file, maxScriptOutputFileBytes+1))
 		closeErr := file.Close()

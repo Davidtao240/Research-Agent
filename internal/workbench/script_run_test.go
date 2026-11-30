@@ -3,10 +3,15 @@ package workbench
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -95,7 +100,7 @@ func TestScriptRunUnconfiguredAndValidation(t *testing.T) {
 	if err := json.Unmarshal(listRes.Body.Bytes(), &listBody); err != nil {
 		t.Fatal(err)
 	}
-	if listBody.Configured || listBody.Limits.MaxOutputFiles != 4 || listBody.Limits.MaxLogBytes != 16384 || listBody.Limits.NetworkAccess {
+	if listBody.Configured || listBody.Limits.TrustBoundary != scriptTrustBoundary || listBody.Limits.MaxOutputFiles != 4 || listBody.Limits.MaxLogBytes != 16384 || listBody.Limits.NetworkAccess {
 		t.Fatalf("unexpected unconfigured metadata: %+v", listBody)
 	}
 
@@ -232,8 +237,8 @@ print("诊断提示", file=sys.stderr)
 	if err := json.Unmarshal(createRes.Body.Bytes(), &created); err != nil {
 		t.Fatal(err)
 	}
-	if created.TimeoutSeconds != 10 || created.MaxOutputFiles != 4 || created.MaxOutputFileBytes != 524288 || created.MaxLogBytes != 16384 {
-		t.Fatalf("missing resource limits in receipt: %+v", created)
+	if created.TrustBoundary != scriptTrustBoundary || created.TimeoutSeconds != 10 || created.MaxOutputFiles != 4 || created.MaxOutputFileBytes != 524288 || created.MaxLogBytes != 16384 {
+		t.Fatalf("missing resource limits or trustBoundary in receipt: %+v", created)
 	}
 
 	// Replay with identical requestId & params -> 200 OK same runId
@@ -575,5 +580,242 @@ func TestScriptRunRestartRecoveryAndBackupRestore(t *testing.T) {
 	published, err := restored.publishScriptRunArtifact(ctx, project.ProjectID, okDone.RunID, okDone.Artifacts[0].Name, okDone.Artifacts[0].SHA256)
 	if err != nil || published.SHA256 != okDone.Artifacts[0].SHA256 {
 		t.Fatalf("publish restored artifact failed: %+v (%v)", published, err)
+	}
+}
+
+func isPIDAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		out, err := exec.Command("tasklist", "/FI", fmt.Sprintf("PID eq %d", pid), "/NH", "/FO", "CSV").Output()
+		if err != nil {
+			return false
+		}
+		return strings.Contains(string(out), fmt.Sprintf(`"%d"`, pid))
+	}
+	err := exec.Command("kill", "-0", strconv.Itoa(pid)).Run()
+	return err == nil
+}
+
+func waitForPIDExit(t *testing.T, pid int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if !isPIDAlive(pid) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("child process PID %d survived after parent termination", pid)
+}
+
+func TestScriptRunSandboxBoundaryAndSymlinkEscape(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	// 1. Reject outputs/ replaced with a directory link/junction pointing outside sandboxDir.
+	outsideDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outsideDir, "secret.txt"), []byte("host-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sandboxDir := t.TempDir()
+	outputDir := filepath.Join(sandboxDir, "outputs")
+	var linkErr error
+	if runtime.GOOS == "windows" {
+		linkErr = exec.Command("cmd", "/C", "mklink", "/J", outputDir, outsideDir).Run()
+	} else {
+		linkErr = os.Symlink(outsideDir, outputDir)
+	}
+	if linkErr != nil {
+		t.Fatalf("create directory link for escape test: %v", linkErr)
+	}
+	if _, err := store.collectScriptArtifacts("run-escape-dir", sandboxDir, outputDir); err == nil {
+		t.Fatalf("expected collectScriptArtifacts to reject symlink/junction outputDir escaping sandbox")
+	}
+
+	// 2. Reject subdirectory inside outputs/.
+	sandboxSub := t.TempDir()
+	outputSub := filepath.Join(sandboxSub, "outputs")
+	if err := os.MkdirAll(filepath.Join(outputSub, "nested"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.collectScriptArtifacts("run-subdir", sandboxSub, outputSub); err == nil {
+		t.Fatalf("expected collectScriptArtifacts to reject subdirectory in outputs")
+	}
+
+	// 3. Reject file symlink escaping sandbox (when OS permits creating file symlinks).
+	sandboxSym := t.TempDir()
+	outputSym := filepath.Join(sandboxSym, "outputs")
+	if err := os.MkdirAll(outputSym, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outsideDir, "secret.txt"), filepath.Join(outputSym, "leak.txt")); err == nil {
+		if _, err := store.collectScriptArtifacts("run-sym-file", sandboxSym, outputSym); err == nil {
+			t.Fatalf("expected collectScriptArtifacts to reject symlink file inside outputs")
+		}
+	}
+
+	// 4. Reject output file exceeding 512 KiB size cap.
+	sandboxBig := t.TempDir()
+	outputBig := filepath.Join(sandboxBig, "outputs")
+	if err := os.MkdirAll(outputBig, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outputBig, "too_big.txt"), bytes.Repeat([]byte("X"), maxScriptOutputFileBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.collectScriptArtifacts("run-big", sandboxBig, outputBig); err == nil {
+		t.Fatalf("expected collectScriptArtifacts to reject file > 512 KiB")
+	}
+
+	// 5. Reject path traversal in publishScriptRunArtifact directly.
+	project, _, err := store.createProject(ctx, createProjectInput{RequestID: "boundary-proj", Title: "边界校验项目", TemplateID: "experiment"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.publishScriptRunArtifact(ctx, project.ProjectID, "nonexistent", "../escape.txt", strings.Repeat("a", 64)); !errors.Is(err, errScriptArtifactNotFound) {
+		t.Fatalf("expected errScriptArtifactNotFound for traversal name, got %v", err)
+	}
+}
+
+func TestScriptRunChildProcessCleanupAndLogDigestGuards(t *testing.T) {
+	python := scriptRunTestPython(t)
+	ctx := t.Context()
+
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	project, _, err := store.createProject(ctx, createProjectInput{RequestID: "proc-guard-proj", Title: "进程树与摘要验证", TemplateID: "experiment"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := NewHandler(store, nil, HandlerConfig{ScriptPython: python})
+
+	// Helper to spawn a child python process, write its PID to markerFile, and wait.
+	makeSpawnerScript := func(markerPath string) string {
+		return fmt.Sprintf(`import subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-I", "-B", "-c", "import time; time.sleep(30)"])
+with open(%q, "w", encoding="utf-8") as f:
+    f.write(str(child.pid))
+time.sleep(30)
+`, markerPath)
+	}
+
+	waitForChildPID := func(markerPath string) int {
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			raw, err := os.ReadFile(markerPath)
+			if err == nil {
+				if pid, convErr := strconv.Atoi(strings.TrimSpace(string(raw))); convErr == nil && pid > 0 {
+					return pid
+				}
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for child PID marker %s", markerPath)
+		return 0
+	}
+
+	// 1. Cancel kills parent AND spawned child process tree.
+	cancelMarker := filepath.Join(t.TempDir(), "cancel-child.pid")
+	cancelScript, err := store.saveWorkspaceDocument(ctx, project.ProjectID, "spawn_cancel.py", "", makeSpawnerScript(cancelMarker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	createCancel := doScriptJSON(t, handler, http.MethodPost, "http://127.0.0.1/api/v1/projects/"+project.ProjectID+"/script-runs", map[string]any{
+		"requestId":       "req-spawn-cancel",
+		"scriptVersionId": cancelScript.VersionID,
+		"timeoutSeconds":  25,
+		"confirmed":       true,
+	})
+	if createCancel.Code != http.StatusCreated {
+		t.Fatalf("create cancel spawn run: got %d %s", createCancel.Code, createCancel.Body.String())
+	}
+	var cancelRun ScriptRun
+	_ = json.Unmarshal(createCancel.Body.Bytes(), &cancelRun)
+	if cancelRun.TrustBoundary != scriptTrustBoundary {
+		t.Fatalf("expected trustBoundary=%s, got %q", scriptTrustBoundary, cancelRun.TrustBoundary)
+	}
+	cancelChildPID := waitForChildPID(cancelMarker)
+
+	cancelRes := doScriptJSON(t, handler, http.MethodPost, "http://127.0.0.1/api/v1/projects/"+project.ProjectID+"/script-runs/"+cancelRun.RunID+"/cancel", map[string]any{})
+	if cancelRes.Code != http.StatusOK {
+		t.Fatalf("cancel spawn run: got %d %s", cancelRes.Code, cancelRes.Body.String())
+	}
+	cancelDone := waitForScriptRun(t, handler, project.ProjectID, cancelRun.RunID, func(r ScriptRun) bool {
+		return !scriptRunActive(r.Status)
+	})
+	if cancelDone.Status != scriptStatusCancelled || len(cancelDone.Artifacts) != 0 || cancelDone.TrustBoundary != scriptTrustBoundary {
+		t.Fatalf("expected CANCELLED with trustBoundary, got %+v", cancelDone)
+	}
+	waitForPIDExit(t, cancelChildPID, 5*time.Second)
+
+	// 2. Timeout kills parent AND spawned child process tree.
+	timeoutMarker := filepath.Join(t.TempDir(), "timeout-child.pid")
+	timeoutScript, err := store.saveWorkspaceDocument(ctx, project.ProjectID, "spawn_timeout.py", "", makeSpawnerScript(timeoutMarker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	createTimeout := doScriptJSON(t, handler, http.MethodPost, "http://127.0.0.1/api/v1/projects/"+project.ProjectID+"/script-runs", map[string]any{
+		"requestId":       "req-spawn-timeout",
+		"scriptVersionId": timeoutScript.VersionID,
+		"timeoutSeconds":  1,
+		"confirmed":       true,
+	})
+	if createTimeout.Code != http.StatusCreated {
+		t.Fatalf("create timeout spawn run: got %d %s", createTimeout.Code, createTimeout.Body.String())
+	}
+	var timeoutRun ScriptRun
+	_ = json.Unmarshal(createTimeout.Body.Bytes(), &timeoutRun)
+	timeoutChildPID := waitForChildPID(timeoutMarker)
+	timeoutDone := waitForScriptRun(t, handler, project.ProjectID, timeoutRun.RunID, func(r ScriptRun) bool {
+		return !scriptRunActive(r.Status)
+	})
+	if timeoutDone.Status != scriptStatusTimedOut || len(timeoutDone.Artifacts) != 0 || timeoutDone.TrustBoundary != scriptTrustBoundary {
+		t.Fatalf("expected TIMED_OUT with trustBoundary, got %+v", timeoutDone)
+	}
+	waitForPIDExit(t, timeoutChildPID, 5*time.Second)
+
+	// 3. Stderr log byte cap (16 KiB) + SHA-256 verification on output artifact.
+	stderrAndOutScript, err := store.saveWorkspaceDocument(ctx, project.ProjectID, "stderr_cap.py", "",
+		"import os, sys\nprint('E' * 20000, file=sys.stderr)\nopen(os.path.join(os.environ['RESEARCH_OUTPUT_DIR'], 'out.txt'), 'w', encoding='utf-8').write('verified-output')\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	capRes := doScriptJSON(t, handler, http.MethodPost, "http://127.0.0.1/api/v1/projects/"+project.ProjectID+"/script-runs", map[string]any{
+		"requestId":       "req-stderr-cap",
+		"scriptVersionId": stderrAndOutScript.VersionID,
+		"timeoutSeconds":  10,
+		"confirmed":       true,
+	})
+	if capRes.Code != http.StatusCreated {
+		t.Fatalf("create stderr cap run: got %d %s", capRes.Code, capRes.Body.String())
+	}
+	var capRun ScriptRun
+	_ = json.Unmarshal(capRes.Body.Bytes(), &capRun)
+	capDone := waitForScriptRun(t, handler, project.ProjectID, capRun.RunID, func(r ScriptRun) bool {
+		return !scriptRunActive(r.Status)
+	})
+	if capDone.Status != scriptStatusSucceeded || !capDone.StderrTruncated || len(capDone.Stderr) != maxScriptLogBytes {
+		t.Fatalf("expected truncated 16 KiB stderr, got status=%s trunc=%v len=%d", capDone.Status, capDone.StderrTruncated, len(capDone.Stderr))
+	}
+	wantSHA := digestHex([]byte("verified-output"))
+	if len(capDone.Artifacts) != 1 || capDone.Artifacts[0].SHA256 != wantSHA || capDone.Artifacts[0].Size != len("verified-output") {
+		t.Fatalf("unexpected artifact SHA-256/size: %+v want %s", capDone.Artifacts, wantSHA)
+	}
+	// Verify tampering with stored object is caught before publishing.
+	if err := os.WriteFile(filepath.Join(store.objectsDir, wantSHA), []byte("tampered-output"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.publishScriptRunArtifact(ctx, project.ProjectID, capDone.RunID, "out.txt", wantSHA); !errors.Is(err, errScriptArtifactDigestMismatch) {
+		t.Fatalf("expected errScriptArtifactDigestMismatch on tampered object, got %v", err)
 	}
 }

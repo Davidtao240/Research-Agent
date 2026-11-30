@@ -15,8 +15,13 @@ export const scriptRunStatusLabels = {
 
 export type ScriptRunStatus = keyof typeof scriptRunStatusLabels
 
+export const scriptTrustBoundaryLabels: Record<string, string> = {
+  trusted_deployment_python: '部署宿主权限·仅限可信脚本',
+}
+
 export interface ScriptRunLimits {
   runner: string
+  trustBoundary: string
   networkAccess: boolean
   minTimeoutSeconds: number
   maxTimeoutSeconds: number
@@ -45,6 +50,7 @@ export interface ScriptRun {
   inputVersionId?: string
   inputPath?: string
   inputSha256?: string
+  trustBoundary: string
   timeoutSeconds: number
   maxOutputFiles: number
   maxOutputFileBytes: number
@@ -102,6 +108,7 @@ function isNonNegativeInt(value: unknown): value is number {
 function isScriptRunLimits(value: unknown): value is ScriptRunLimits {
   return isRecord(value)
     && typeof value.runner === 'string' && value.runner.length > 0
+    && typeof value.trustBoundary === 'string' && value.trustBoundary.length > 0
     && typeof value.networkAccess === 'boolean'
     && isPositiveInt(value.minTimeoutSeconds)
     && isPositiveInt(value.maxTimeoutSeconds)
@@ -132,6 +139,7 @@ export function isScriptRun(value: unknown): value is ScriptRun {
     && (value.inputVersionId === undefined || isPathId(value.inputVersionId))
     && (value.inputPath === undefined || typeof value.inputPath === 'string')
     && (value.inputSha256 === undefined || isDigest(value.inputSha256))
+    && typeof value.trustBoundary === 'string' && value.trustBoundary.length > 0
     && isPositiveInt(value.timeoutSeconds)
     && isPositiveInt(value.maxOutputFiles)
     && isPositiveInt(value.maxOutputFileBytes)

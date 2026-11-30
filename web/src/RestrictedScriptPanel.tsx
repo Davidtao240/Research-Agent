@@ -5,7 +5,7 @@ import { ProjectDate } from './ProjectDetails'
 import { errorMessage } from './projects'
 import {
   cancelScriptRun, createScriptRun, getScriptRun, isScriptRunActive, listScriptRuns, publishScriptArtifact,
-  scriptRunStatusLabels,
+  scriptRunStatusLabels, scriptTrustBoundaryLabels,
 } from './scriptRuns'
 import type { ScriptRun, ScriptRunLimits } from './scriptRuns'
 import { listFiles } from './workspace'
@@ -208,13 +208,19 @@ export function RestrictedScriptPanel({ projectId, onArtifactPublished }: {
           {loadError && <p className="form-error" role="alert">{loadError}</p>}
           {!loading && !loadError && !configured && (
             <p className="workspace-note" role="status">
-              服务端尚未启用受限本机脚本运行器。请由部署方显式配置环境变量 <code>RESEARCH_SCRIPT_PYTHON</code> 后重启服务。
+              服务端尚未启用本机可信脚本运行器。仅在部署方确认执行对象为可信项目脚本时，再通过环境变量 <code>RESEARCH_SCRIPT_PYTHON</code> 启用；不可信第三方代码请部署至低权限操作系统容器或独立隔离 Worker。
             </p>
           )}
           {configured && limits && (
             <>
+              <p className="workspace-note" role="note">
+                <strong>执行边界提醒（仅限可信脚本）：</strong>
+                当前运行器使用<strong>部署宿主权限</strong>执行项目内已保存脚本（Python <code>-I -B</code> 环境隔离、标准库 <code>socket</code> 拦截、独立临时目录、有界日志/产物与进程树终止），
+                <strong>不提供操作系统容器或内核命名空间级强隔离</strong>，请勿用于运行来源不明或不可信的第三方代码。
+                信任边界：<code>{limits.trustBoundary}</code>（{scriptTrustBoundaryLabels[limits.trustBoundary] ?? limits.trustBoundary}）。
+              </p>
               <p className="workspace-note">
-                隔离运行器（Python <code>-I -B</code>、禁用网络） · 超时 {limits.minTimeoutSeconds}–{limits.maxTimeoutSeconds} 秒 ·
+                资源上限：超时 {limits.minTimeoutSeconds}–{limits.maxTimeoutSeconds} 秒 ·
                 脚本上限 {formatKiB(limits.maxScriptBytes)} · 输入上限 {formatKiB(limits.maxInputBytes)} ·
                 日志各上限 {formatKiB(limits.maxLogBytes)} · 产物最多 {limits.maxOutputFiles} 份（单份 {formatKiB(limits.maxOutputFileBytes)}，总计 {formatKiB(limits.maxOutputTotalBytes)}）
               </p>
@@ -267,7 +273,7 @@ export function RestrictedScriptPanel({ projectId, onArtifactPublished }: {
                       setConfirmed(event.currentTarget.checked)
                       setActionError('')
                     }} />
-                  <span>我已核对脚本与输入版本，明确授权在本机无网络临时沙箱中运行</span>
+                  <span>我已核对脚本与输入版本，确认其为可信项目脚本，知晓当前运行器使用部署宿主权限（非操作系统容器隔离），明确授权运行</span>
                 </label>
                 {actionError && <p className="form-error" role="alert">{actionError}</p>}
                 {activeRun && <p className="workspace-note" role="status">当前项目已有运行中的脚本（{activeRun.runId.slice(0, 8)}），请等待完成或先停止。</p>}
@@ -305,7 +311,7 @@ export function RestrictedScriptPanel({ projectId, onArtifactPublished }: {
                       )}
                     </p>
                     <p className="task-note">
-                      运行编号 <code>{run.runId}</code>
+                      运行编号 <code>{run.runId}</code> · 信任边界 <code>{run.trustBoundary}</code>
                       {run.startedAt && <> · 开始 <ProjectDate value={run.startedAt} withTime /></>}
                       {run.finishedAt && <> · 结束 <ProjectDate value={run.finishedAt} withTime /></>}
                     </p>
