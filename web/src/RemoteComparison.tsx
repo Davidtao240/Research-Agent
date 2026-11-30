@@ -28,7 +28,7 @@ type RemoteJob = {
   resultSha256?: string
 }
 type RemoteScatter = { size: number; sha256: string; retrieved: boolean }
-type Snapshot = { configured: boolean; job?: RemoteJob; reportRetrieved: boolean; scatter?: RemoteScatter }
+type Snapshot = { configured: boolean; job?: RemoteJob; reportRetrieved: boolean; scatter?: RemoteScatter; nodeMissing?: boolean }
 type Action = keyof typeof actionLabels
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -45,6 +45,7 @@ function isOptionalDate(value: unknown) {
 
 function isSnapshot(value: unknown): value is Snapshot {
   if (!isRecord(value) || typeof value.configured !== 'boolean' || typeof value.reportRetrieved !== 'boolean') return false
+  if (value.nodeMissing !== undefined && typeof value.nodeMissing !== 'boolean') return false
   const { job, scatter } = value
   if (scatter !== undefined && (!isRecord(scatter) || typeof scatter.size !== 'number'
     || !Number.isSafeInteger(scatter.size) || scatter.size <= 0 || !isDigest(scatter.sha256)
@@ -143,13 +144,14 @@ export function RemoteComparison({ projectId, taskId, onReportSaved }: {
   const canListArtifacts = configured === true && job?.status === 'SUCCEEDED'
   const canRetrieveScatter = canListArtifacts && !!scatter && !scatter.retrieved
   const scatterMissing = job?.status === 'SUCCEEDED' && job.jobId === listedJobId && !scatter
-  const canSubmit = configured === true && (!job || job.status === 'PENDING')
+  const canSubmit = configured === true && (!job || (job.status === 'PENDING' && snapshot?.nodeMissing === true))
   const canCancel = configured === true
     && (job?.status === 'PENDING' || job?.status === 'RUNNING' || job?.status === 'CANCELLING')
   const canRefresh = configured === true && (!!job || error?.action === 'submit' || error?.action === 'refresh')
   const canRetrieve = configured === true && job?.status === 'SUCCEEDED' && !reportRetrieved
   const resultDigest = job?.status === 'SUCCEEDED' && reportRetrieved ? job.resultSha256 : undefined
-  const watchStatus = configured && (job?.status === 'RUNNING' || job?.status === 'CANCELLING')
+  const watchStatus = configured && ((job?.status === 'PENDING' && snapshot?.nodeMissing !== true)
+    || job?.status === 'RUNNING' || job?.status === 'CANCELLING')
 
   useEffect(() => () => active.current?.abort(), [])
 
@@ -290,8 +292,11 @@ export function RemoteComparison({ projectId, taskId, onReportSaved }: {
         </p>}
         {job.resultSha256 && <p className="task-note">报告{snapshot?.reportRetrieved ? '已取回' : '待取回'} · SHA-256 <code>{job.resultSha256}</code></p>}
       </div>}
+      {job?.status === 'PENDING' && !snapshot?.nodeMissing && <p className="task-note" role="status" data-remote-comparison-reconciling>
+        正在自动核对节点上的原作业状态（只读查询，不重传 CSV）；仅当节点明确确认未收到该作业时才开放再次提交。
+      </p>}
       {canSubmit && <>
-        {job?.status === 'PENDING' && <p className="task-note">再次提交会沿用当前作业编号。</p>}
+        {job?.status === 'PENDING' && <p className="task-note">计算节点确认未收到此作业，再次提交会沿用当前作业编号。</p>}
         <label className="task-input-option task-note">
           <input type="checkbox" checked={confirmed} disabled={!!busy} data-remote-comparison-confirm
             onChange={(event) => setConfirmed(event.currentTarget.checked)} />

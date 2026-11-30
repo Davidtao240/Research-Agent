@@ -318,12 +318,13 @@ func (s *Store) remoteComparisonHandler(node *ComputeNode, action string) http.H
 		defer cancel()
 		updated, err := node.reconcileJob(nodeCtx, job, method, source)
 		if (err != nil && action == "cancel") || (errors.Is(err, errRemoteMissing) && (job.Status == remotePending || job.Status == taskCancelling)) {
-			current, err := readRemoteComparison(ctx, s.db, projectID, taskID)
-			if err != nil {
-				writeStoreError(w, "read unconfirmed remote comparison", err)
+			current, err2 := readRemoteComparison(ctx, s.db, projectID, taskID)
+			if err2 != nil {
+				writeStoreError(w, "read unconfirmed remote comparison", err2)
 				return
 			}
-			writeRemoteComparison(w, node, current)
+			nodeMissing := errors.Is(err, errRemoteMissing) && current.Status == remotePending
+			writeRemoteComparisonState(w, node, current, nodeMissing)
 			return
 		}
 		if err != nil {
@@ -367,6 +368,10 @@ func (s *Store) retrieveRemoteComparison(w http.ResponseWriter, r *http.Request,
 }
 
 func writeRemoteComparison(w http.ResponseWriter, node *ComputeNode, job remoteComparison) {
+	writeRemoteComparisonState(w, node, job, false)
+}
+
+func writeRemoteComparisonState(w http.ResponseWriter, node *ComputeNode, job remoteComparison, nodeMissing bool) {
 	var receipt *computeJob
 	if job.JobID != "" {
 		receipt = &job.computeJob
@@ -380,5 +385,6 @@ func writeRemoteComparison(w http.ResponseWriter, node *ComputeNode, job remoteC
 		Job             *computeJob    `json:"job,omitempty"`
 		ReportRetrieved bool           `json:"reportRetrieved"`
 		Scatter         *remoteScatter `json:"scatter,omitempty"`
-	}{node != nil, receipt, job.result != "", scatter})
+		NodeMissing     bool           `json:"nodeMissing,omitempty"`
+	}{node != nil, receipt, job.result != "", scatter, nodeMissing})
 }
