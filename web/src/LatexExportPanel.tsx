@@ -18,7 +18,17 @@ interface LatexDiagnostic {
   message: string
 }
 
+interface LatexExportAsset {
+  originalRef: string
+  zipPath: string
+  sourceKind: string
+  sourceId: string
+  sha256: string
+  size: number
+}
+
 interface LatexLastGoodPdf {
+  artifactId: string
   versionId: string
   sourcePath: string
   sourceSha256: string
@@ -39,10 +49,13 @@ interface LatexExportResponse {
   texContent: string
   bibContent: string
   texSha256: string
+  assets?: LatexExportAsset[]
   compiled: boolean
+  artifactId?: string
   pdfFilename?: string
   pdfSha256?: string
   pdfSize?: number
+  pdfUrl?: string
   pdfBase64?: string
   compileError?: string
   diagnostics?: LatexDiagnostic[]
@@ -56,9 +69,17 @@ function isLatexDiagnostic(value: unknown): value is LatexDiagnostic {
     && (item.sourceLine === undefined || (typeof item.sourceLine === 'number' && Number.isSafeInteger(item.sourceLine)))
 }
 
+function isLatexExportAsset(value: unknown): value is LatexExportAsset {
+  const item = value as Partial<LatexExportAsset> | null
+  return !!item && typeof item.originalRef === 'string' && typeof item.zipPath === 'string'
+    && typeof item.sourceKind === 'string' && typeof item.sourceId === 'string'
+    && typeof item.sha256 === 'string' && typeof item.size === 'number' && Number.isSafeInteger(item.size)
+}
+
 function isLatexLastGoodPdf(value: unknown): value is LatexLastGoodPdf {
   const item = value as Partial<LatexLastGoodPdf> | null
-  return !!item && typeof item.versionId === 'string' && typeof item.sourcePath === 'string'
+  return !!item && typeof item.artifactId === 'string' && typeof item.versionId === 'string'
+    && typeof item.sourcePath === 'string'
     && typeof item.sourceSha256 === 'string' && typeof item.preset === 'string'
     && typeof item.pdfFilename === 'string' && typeof item.pdfSha256 === 'string'
     && typeof item.pdfSize === 'number' && Number.isSafeInteger(item.pdfSize) && item.pdfSize > 0
@@ -71,6 +92,9 @@ function isLatexExportResponse(value: unknown): value is LatexExportResponse {
     && typeof resp.preset === 'string' && typeof resp.texFilename === 'string'
     && typeof resp.texContent === 'string' && typeof resp.bibContent === 'string'
     && typeof resp.texSha256 === 'string' && typeof resp.compiled === 'boolean'
+    && (resp.artifactId === undefined || typeof resp.artifactId === 'string')
+    && (resp.pdfUrl === undefined || typeof resp.pdfUrl === 'string')
+    && (resp.assets === undefined || (Array.isArray(resp.assets) && resp.assets.every(isLatexExportAsset)))
     && (resp.diagnostics === undefined || (Array.isArray(resp.diagnostics) && resp.diagnostics.every(isLatexDiagnostic)))
     && (resp.lastGoodPdf === undefined || isLatexLastGoodPdf(resp.lastGoodPdf))
 }
@@ -118,7 +142,7 @@ export function LatexExportPanel({ projectId, file, dirty, onSavedTex, onJumpToL
     if (active.current) return
     const controller = new AbortController()
     active.current = controller
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(35_000)])
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(compilePdf ? 65_000 : 35_000)])
     setBusy(compilePdf ? 'compile' : 'export')
     setError('')
     setNotice('')
@@ -247,20 +271,35 @@ export function LatexExportPanel({ projectId, file, dirty, onSavedTex, onJumpToL
             onClick={() => void saveTexToWorkspace()}>
             {busy === 'save' ? '正在保存 .tex…' : '保存 .tex 到工作区'}
           </button>
-          {result.compiled && result.pdfBase64 && result.pdfFilename && (
+          {result.compiled && result.pdfFilename && (result.pdfUrl || result.lastGoodPdf?.pdfUrl) ? (
+            <a className="button primary" href={result.pdfUrl ?? result.lastGoodPdf!.pdfUrl} download={result.pdfFilename}>
+              下载不可变编译 PDF
+            </a>
+          ) : result.compiled && result.pdfBase64 && result.pdfFilename && (
             <button className="button primary" type="button" onClick={() => {
               downloadBlob(base64ToBlob(result.pdfBase64!, 'application/pdf'), result.pdfFilename!)
             }}>下载编译 PDF</button>
           )}
         </div>
         {result.compiled && result.pdfSha256 && (
-          <p className="workspace-note">PDF SHA-256 <code>{result.pdfSha256.slice(0, 12)}</code> · 大小 {result.pdfSize} 字节</p>
+          <p className="workspace-note">
+            成品编号 <code>{(result.artifactId ?? result.lastGoodPdf?.artifactId ?? '').slice(0, 12)}</code> ·
+            来源版本 <code>{result.versionId.slice(0, 12)}</code> ·
+            PDF SHA-256 <code>{result.pdfSha256.slice(0, 12)}</code> ·
+            大小 {result.pdfSize} 字节
+          </p>
+        )}
+        {result.assets && result.assets.length > 0 && (
+          <p className="workspace-note">
+            已锁定图件 {result.assets.length} 项：{result.assets.map((item) => `${item.zipPath} (${item.sha256.slice(0, 8)})`).join('、')}
+          </p>
         )}
         {result.compileError && <p className="form-error" role="alert">{result.compileError}</p>}
         {!result.compiled && result.lastGoodPdf && (
           <div className="workspace-last-good-pdf" role="status">
             <p className="workspace-note">
-              已保留上次成功编译的 PDF 成品 · 来源版本 <code>{result.lastGoodPdf.versionId.slice(0, 12)}</code> ·
+              已保留上次成功编译的不可变 PDF 成品 · 成品编号 <code>{result.lastGoodPdf.artifactId.slice(0, 12)}</code> ·
+              来源版本 <code>{result.lastGoodPdf.versionId.slice(0, 12)}</code> ·
               源 SHA-256 <code>{result.lastGoodPdf.sourceSha256.slice(0, 12)}</code> ·
               PDF 大小 {result.lastGoodPdf.pdfSize} 字节
             </p>

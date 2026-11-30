@@ -3,8 +3,12 @@ package workbench
 import (
 	"archive/zip"
 	"bytes"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -419,5 +423,501 @@ func TestLatexExportPreservesLastGoodPDFOnCompileFailure(t *testing.T) {
 	failHandler.ServeHTTP(isoRec, isoReq)
 	if isoRec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 on cross-project latex-pdf download, got %d", isoRec.Code)
+	}
+}
+
+func makeTestPNGBytes(t *testing.T, r, g, b uint8) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	c := color.RGBA{R: r, G: g, B: b, A: 255}
+	for y := 0; y < 16; y++ {
+		for x := 0; x < 16; x++ {
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestLatexAssetBundlingMultiPassAndMissingDiagnostics(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	project, _, err := store.createProject(ctx, createProjectInput{
+		RequestID:  "req-latex-a4",
+		Title:      "LaTeX 图件与多遍编译项目",
+		TemplateID: "paper",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pngBytes := makeTestPNGBytes(t, 20, 120, 220)
+	mat, _, err := store.saveMaterial(ctx, project.ProjectID, "chart.png", bytes.NewReader(pngBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	work := literature.Work{
+		DOI:     "10.1000/a4.2026",
+		Title:   "Multi-Pass LaTeX Delivery",
+		Authors: []string{"Zhang, Min"},
+		Journal: "Journal of Systems",
+		Year:    2026,
+	}
+	if _, _, err := store.saveCitation(ctx, project.ProjectID, work); err != nil {
+		t.Fatal(err)
+	}
+	citeKey := citationKey(work.DOI)
+
+	markdownV1 := strings.Join([]string{
+		"# 含图件与目录的测试论文",
+		"",
+		"## 摘要",
+		"测试公式 $a^2 + b^2 = c^2$ 与引用 [@" + citeKey + "]。",
+		"",
+		"## 引言",
+		"实验结构如下：",
+		"![实验框架图](materials/chart.png)",
+		"",
+		"## 实验结果",
+		"$$",
+		"\\int_0^1 x^2 dx = \\frac{1}{3}",
+		"$$",
+	}, "\n")
+	v1, err := store.saveWorkspaceDocument(ctx, project.ProjectID, "paper/full.md", "", markdownV1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Stub checks that figures/fig-01-chart.png exists in compile dir and counts passes via pass-count.txt
+	passLog := filepath.Join(t.TempDir(), "passes.txt")
+	multiPassStub := createLatexStubScript(t, "fake-xelatex-multipass",
+		"if not exist \"figures\\fig-01-chart.png\" exit /b 3\r\necho pass>>\""+passLog+"\"\r\necho %%PDF-1.4 v1-with-chart>main.pdf\r\nexit /b 0",
+		"test -f figures/fig-01-chart.png || exit 3\necho pass >> \""+passLog+"\"\nprintf '%%PDF-1.4 v1-with-chart' > main.pdf\nexit 0",
+	)
+	handler := NewHandler(store, nil, HandlerConfig{LatexBin: multiPassStub})
+	v1Route := "http://127.0.0.1" + projectsPath + "/" + project.ProjectID + "/files/versions/" + v1.VersionID + "/latex"
+
+	// 1) ZIP includes real PNG asset, references.bib, and main.tex with active \includegraphics & \tableofcontents
+	zipReq := httptest.NewRequestWithContext(ctx, http.MethodPost, v1Route+"/zip", strings.NewReader(`{"preset":"zh_article"}`))
+	zipReq.Header.Set("Content-Type", "application/json")
+	zipRec := httptest.NewRecorder()
+	handler.ServeHTTP(zipRec, zipReq)
+	if zipRec.Code != http.StatusOK {
+		t.Fatalf("zip returned %d: %s", zipRec.Code, zipRec.Body)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(zipRec.Body.Bytes()), int64(zipRec.Body.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	zipFiles := map[string][]byte{}
+	for _, f := range zr.File {
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		zipFiles[f.Name] = data
+	}
+	texText := string(zipFiles["full.tex"])
+	if !strings.Contains(texText, `\includegraphics[width=0.82\linewidth]{figures/fig-01-chart.png}`) {
+		t.Fatalf("expected active includegraphics in tex:\n%s", texText)
+	}
+	if strings.Contains(texText, `% \includegraphics`) {
+		t.Fatalf("tex should not emit commented includegraphics:\n%s", texText)
+	}
+	if !strings.Contains(texText, `\tableofcontents`) {
+		t.Fatalf("expected \\tableofcontents for multi-section doc:\n%s", texText)
+	}
+	if !bytes.Equal(zipFiles["figures/fig-01-chart.png"], pngBytes) {
+		t.Fatalf("zip figures/fig-01-chart.png bytes mismatch (got %d bytes, want %d)", len(zipFiles["figures/fig-01-chart.png"]), len(pngBytes))
+	}
+
+	// 2) Compile v1 -> verifies image exists in compile temp dir and multi-pass ran (>= 2 passes for TOC)
+	cReq := httptest.NewRequestWithContext(ctx, http.MethodPost, v1Route, strings.NewReader(`{"preset":"zh_article","compilePdf":true}`))
+	cReq.Header.Set("Content-Type", "application/json")
+	cRec := httptest.NewRecorder()
+	handler.ServeHTTP(cRec, cReq)
+	if cRec.Code != http.StatusOK {
+		t.Fatalf("v1 compile returned %d: %s", cRec.Code, cRec.Body)
+	}
+	var resp1 latexExportResponse
+	if err := json.Unmarshal(cRec.Body.Bytes(), &resp1); err != nil {
+		t.Fatal(err)
+	}
+	if !resp1.Compiled || len(resp1.Assets) != 1 || resp1.Assets[0].SHA256 != mat.SHA256 || resp1.Assets[0].SourceID != mat.MaterialID {
+		t.Fatalf("unexpected v1 compile response or locked assets: %+v", resp1)
+	}
+	passesRaw, err := os.ReadFile(passLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	passCount := len(strings.Split(strings.TrimSpace(string(passesRaw)), "\n"))
+	if passCount < 2 {
+		t.Fatalf("expected bounded multi-pass compilation (>=2 passes for TOC), got %d", passCount)
+	}
+
+	// 3) Save v2 referencing a missing image at Markdown line 8 -> compile fails with exact sourceLine=8 while preserving v1 lastGoodPdf
+	markdownV2 := strings.Replace(markdownV1, "materials/chart.png", "deleted_chart.png", 1)
+	v2, err := store.saveWorkspaceDocument(ctx, project.ProjectID, v1.Path, v1.SHA256, markdownV2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2Route := "http://127.0.0.1" + projectsPath + "/" + project.ProjectID + "/files/versions/" + v2.VersionID + "/latex"
+	cReq2 := httptest.NewRequestWithContext(ctx, http.MethodPost, v2Route, strings.NewReader(`{"preset":"zh_article","compilePdf":true}`))
+	cReq2.Header.Set("Content-Type", "application/json")
+	cRec2 := httptest.NewRecorder()
+	handler.ServeHTTP(cRec2, cReq2)
+	if cRec2.Code != http.StatusOK {
+		t.Fatalf("v2 compile returned %d: %s", cRec2.Code, cRec2.Body)
+	}
+	var resp2 latexExportResponse
+	if err := json.Unmarshal(cRec2.Body.Bytes(), &resp2); err != nil {
+		t.Fatal(err)
+	}
+	if resp2.Compiled {
+		t.Fatalf("expected v2 compile with missing image to fail, got compiled=true")
+	}
+	foundExactLine := false
+	for _, d := range resp2.Diagnostics {
+		if d.SourceLine == 8 && strings.Contains(d.Message, "deleted_chart.png") {
+			foundExactLine = true
+			break
+		}
+	}
+	if !foundExactLine {
+		t.Fatalf("expected missing image diagnostic at sourceLine=8, got: %+v", resp2.Diagnostics)
+	}
+	if resp2.LastGoodPDF == nil || resp2.LastGoodPDF.ArtifactID != resp1.ArtifactID || resp2.LastGoodPDF.PdfSHA256 != resp1.PdfSHA256 {
+		t.Fatalf("expected v1 immutable lastGoodPdf to be preserved, got: %+v", resp2.LastGoodPDF)
+	}
+}
+
+func TestLatexImmutablePDFReceiptsAndBackupRestore(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	project, _, err := store.createProject(ctx, createProjectInput{
+		RequestID:  "req-latex-a5",
+		Title:      "不可变 PDF 成品与备份恢复项目",
+		TemplateID: "paper",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	v1, err := store.saveWorkspaceDocument(ctx, project.ProjectID, "paper/receipt.md", "", "# 第一版\n\n## 引言\n内容一。\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stubV1 := createLatexStubScript(t, "fake-xelatex-v1",
+		"echo %%PDF-1.4 artifact-v1-bytes>main.pdf\r\nexit /b 0",
+		"printf '%%PDF-1.4 artifact-v1-bytes' > main.pdf\nexit 0",
+	)
+	v1Route := "http://127.0.0.1" + projectsPath + "/" + project.ProjectID + "/files/versions/" + v1.VersionID + "/latex"
+	req1 := httptest.NewRequestWithContext(ctx, http.MethodPost, v1Route, strings.NewReader(`{"preset":"zh_article","compilePdf":true}`))
+	req1.Header.Set("Content-Type", "application/json")
+	rec1 := httptest.NewRecorder()
+	NewHandler(store, nil, HandlerConfig{LatexBin: stubV1}).ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("v1 compile failed: %d %s", rec1.Code, rec1.Body)
+	}
+	var resp1 latexExportResponse
+	if err := json.Unmarshal(rec1.Body.Bytes(), &resp1); err != nil {
+		t.Fatal(err)
+	}
+	if !resp1.Compiled || resp1.ArtifactID == "" || !strings.Contains(resp1.PdfURL, "/files/latex-pdfs/"+resp1.ArtifactID) {
+		t.Fatalf("expected immutable artifactId and pdfUrl for v1, got: %+v", resp1)
+	}
+
+	// Compile v2 with different PDF bytes
+	v2, err := store.saveWorkspaceDocument(ctx, project.ProjectID, v1.Path, v1.SHA256, "# 第二版\n\n## 引言\n内容二。\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stubV2 := createLatexStubScript(t, "fake-xelatex-v2",
+		"echo %%PDF-1.4 artifact-v2-newer-bytes>main.pdf\r\nexit /b 0",
+		"printf '%%PDF-1.4 artifact-v2-newer-bytes' > main.pdf\nexit 0",
+	)
+	v2Route := "http://127.0.0.1" + projectsPath + "/" + project.ProjectID + "/files/versions/" + v2.VersionID + "/latex"
+	req2 := httptest.NewRequestWithContext(ctx, http.MethodPost, v2Route, strings.NewReader(`{"preset":"zh_article","compilePdf":true}`))
+	req2.Header.Set("Content-Type", "application/json")
+	rec2 := httptest.NewRecorder()
+	h2 := NewHandler(store, nil, HandlerConfig{LatexBin: stubV2})
+	h2.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("v2 compile failed: %d %s", rec2.Code, rec2.Body)
+	}
+	var resp2 latexExportResponse
+	if err := json.Unmarshal(rec2.Body.Bytes(), &resp2); err != nil {
+		t.Fatal(err)
+	}
+	if !resp2.Compiled || resp2.ArtifactID == "" || resp2.ArtifactID == resp1.ArtifactID || resp2.PdfSHA256 == resp1.PdfSHA256 {
+		t.Fatalf("expected distinct immutable artifact for v2, got v1=%+v v2=%+v", resp1, resp2)
+	}
+
+	// Dual-tab immutability: tab holding v1's pdfUrl STILL downloads v1's exact bytes & SHA-256!
+	tab1Req := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1"+resp1.PdfURL, nil)
+	tab1Rec := httptest.NewRecorder()
+	h2.ServeHTTP(tab1Rec, tab1Req)
+	if tab1Rec.Code != http.StatusOK ||
+		tab1Rec.Header().Get("X-Artifact-ID") != resp1.ArtifactID ||
+		tab1Rec.Header().Get("X-Source-Version-ID") != v1.VersionID ||
+		tab1Rec.Header().Get("X-PDF-SHA256") != resp1.PdfSHA256 ||
+		!strings.HasPrefix(tab1Rec.Body.String(), "%PDF-1.4 artifact-v1-bytes") {
+		t.Fatalf("v1 immutable pdfUrl drifted after v2 compile: code=%d headers=%v body=%q", tab1Rec.Code, tab1Rec.Header(), tab1Rec.Body.String())
+	}
+
+	// Convenience alias ?path=... returns latest (v2)
+	latestReq := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1"+projectsPath+"/"+project.ProjectID+"/files/latex-pdf?path=paper/receipt.md", nil)
+	latestRec := httptest.NewRecorder()
+	h2.ServeHTTP(latestRec, latestReq)
+	if latestRec.Code != http.StatusOK || latestRec.Header().Get("X-Artifact-ID") != resp2.ArtifactID || latestRec.Header().Get("X-PDF-SHA256") != resp2.PdfSHA256 {
+		t.Fatalf("latest alias did not return v2: code=%d headers=%v", latestRec.Code, latestRec.Header())
+	}
+
+	// Backup & restore into a new directory with compiler DISABLED (LatexBin: "")
+	backupPath := filepath.Join(t.TempDir(), "workspace-backup.zip")
+	backupFile, err := os.Create(backupPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.writeWorkspaceBackup(ctx, t.TempDir(), backupFile); err != nil {
+		_ = backupFile.Close()
+		t.Fatal(err)
+	}
+	if err := backupFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	restoredDir := filepath.Join(t.TempDir(), "restored-workspace")
+	if err := RestoreWorkspace(ctx, backupPath, restoredDir); err != nil {
+		t.Fatalf("RestoreWorkspace failed: %v", err)
+	}
+	restoredStore, err := Open(restoredDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = restoredStore.Close() })
+
+	// Compiler is disabled (LatexBin: ""), yet historical v1 & v2 PDFs MUST still download identically!
+	restoredHandler := NewHandler(restoredStore, nil, HandlerConfig{LatexBin: ""})
+	for _, want := range []struct {
+		name   string
+		resp   latexExportResponse
+		prefix string
+	}{
+		{"v1", resp1, "%PDF-1.4 artifact-v1-bytes"},
+		{"v2", resp2, "%PDF-1.4 artifact-v2-newer-bytes"},
+	} {
+		dlReq := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1"+want.resp.PdfURL, nil)
+		dlRec := httptest.NewRecorder()
+		restoredHandler.ServeHTTP(dlRec, dlReq)
+		if dlRec.Code != http.StatusOK ||
+			dlRec.Header().Get("X-Artifact-ID") != want.resp.ArtifactID ||
+			dlRec.Header().Get("X-PDF-SHA256") != want.resp.PdfSHA256 ||
+			!strings.HasPrefix(dlRec.Body.String(), want.prefix) {
+			t.Fatalf("restored download %s failed: code=%d headers=%v body=%q", want.name, dlRec.Code, dlRec.Header(), dlRec.Body.String())
+		}
+	}
+}
+
+func TestLatexSchemaMigrationV68ToV69(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, workspaceDatabase)
+	if err := os.MkdirAll(filepath.Join(dir, "objects"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", workspaceSQLiteURI(dbPath, "_pragma=foreign_keys(ON)&_pragma=journal_mode(WAL)"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	if err := migrate(db, 68); err != nil {
+		_ = db.Close()
+		t.Fatalf("migrate to 68 failed: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	upgraded, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open(dir) after v68 failed: %v", err)
+	}
+	t.Cleanup(func() { _ = upgraded.Close() })
+
+	var version int
+	if err := upgraded.db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != workspaceSchemaVersion || version < 69 {
+		t.Fatalf("expected upgraded schema version >= 69 (%d), got %d", workspaceSchemaVersion, version)
+	}
+	var tableName string
+	if err := upgraded.db.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name='latex_pdf_artifacts'`).Scan(&tableName); err != nil {
+		t.Fatalf("latex_pdf_artifacts table missing after migration: %v", err)
+	}
+
+	// Verify ON DELETE CASCADE removes latex_pdf_artifacts when project is deleted
+	project, _, err := upgraded.createProject(ctx, createProjectInput{
+		RequestID:  "req-mig-69",
+		Title:      "迁移级联删除测试",
+		TemplateID: "paper",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := upgraded.saveWorkspaceDocument(ctx, project.ProjectID, "paper/mig.md", "", "# 标题\n\n## 引言\n测试。\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := upgraded.saveLatexLastGoodPDF(ctx, project.ProjectID, doc.WorkspaceFile, latexPresetZhArticle, []byte("%PDF-1.4 mig-test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := upgraded.deleteProject(ctx, project.ProjectID, deleteProjectInput{
+		ExpectedRevision: project.Revision,
+		ConfirmTitle:     project.Title,
+	}); err != nil {
+		t.Fatalf("deleteProject failed with latex_pdf_artifacts present: %v", err)
+	}
+	var remaining int
+	if err := upgraded.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM latex_pdf_artifacts WHERE artifact_id = ?`, saved.ArtifactID).Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
+	if remaining != 0 {
+		t.Fatalf("expected latex_pdf_artifacts to cascade delete, got %d remaining", remaining)
+	}
+}
+
+func TestLatexRealXeLaTeXDeliveryWithImageCiteTOC(t *testing.T) {
+	xelatexBin := strings.TrimSpace(os.Getenv("RESEARCH_LATEX_BIN"))
+	if xelatexBin == "" {
+		candidate := `D:\deepseekharness\research-agent\.local\tinytex_dist\TinyTeX\bin\windows\xelatex.exe`
+		if _, err := os.Stat(candidate); err == nil {
+			xelatexBin = candidate
+		}
+	}
+	if xelatexBin == "" {
+		t.Skip("real xelatex.exe not available")
+	}
+
+	ctx := t.Context()
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	project, _, err := store.createProject(ctx, createProjectInput{
+		RequestID:  "req-real-xelatex",
+		Title:      "真实 XeLaTeX 交付实测",
+		TemplateID: "paper",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pngBytes := makeTestPNGBytes(t, 40, 160, 90)
+	if _, _, err := store.saveMaterial(ctx, project.ProjectID, "experiment_plot.png", bytes.NewReader(pngBytes)); err != nil {
+		t.Fatal(err)
+	}
+	work := literature.Work{
+		DOI:     "10.1000/realxetex.2026",
+		Title:   "Reproducible LaTeX Compilation",
+		Authors: []string{"Wang, Lin"},
+		Journal: "Transactions on Research",
+		Year:    2026,
+	}
+	if _, _, err := store.saveCitation(ctx, project.ProjectID, work); err != nil {
+		t.Fatal(err)
+	}
+	citeKey := citationKey(work.DOI)
+
+	enDoc, err := store.saveWorkspaceDocument(ctx, project.ProjectID, "paper/en_full.md", "", strings.Join([]string{
+		"# Reproducible Research Delivery",
+		"",
+		"## Abstract",
+		"We evaluate inline math $E = mc^2$ and bibliography citations [@" + citeKey + "].",
+		"",
+		"## Introduction",
+		"Figure 1 shows the experimental plot.",
+		"![Experimental Plot](experiment_plot.png)",
+		"",
+		"## Results",
+		"$$",
+		"\\sum_{i=1}^{n} x_i = S",
+		"$$",
+	}, "\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	handler := NewHandler(store, nil, HandlerConfig{LatexBin: xelatexBin})
+	enRoute := "http://127.0.0.1" + projectsPath + "/" + project.ProjectID + "/files/versions/" + enDoc.VersionID + "/latex"
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, enRoute, strings.NewReader(`{"preset":"en_conference","compilePdf":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("real xelatex en_conference returned %d: %s", rec.Code, rec.Body)
+	}
+	var resp latexExportResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.Compiled || resp.PdfSize < 1024 || resp.ArtifactID == "" || resp.PdfURL == "" {
+		t.Fatalf("real xelatex en_conference failed: compiled=%v err=%q diags=%+v size=%d", resp.Compiled, resp.CompileError, resp.Diagnostics, resp.PdfSize)
+	}
+	pdfData, err := base64.StdEncoding.DecodeString(resp.PdfBase64)
+	if err != nil || !bytes.HasPrefix(pdfData, []byte("%PDF-")) {
+		t.Fatalf("invalid PDF output from real xelatex: err=%v len=%d", err, len(pdfData))
+	}
+	t.Logf("real XeLaTeX en_conference succeeded: artifactId=%s pdfSize=%d sha256=%s assets=%d", resp.ArtifactID, resp.PdfSize, resp.PdfSHA256[:12], len(resp.Assets))
+
+	// Also verify missing image fails cleanly in real XeLaTeX with exact sourceLine=8 while preserving lastGoodPdf
+	brokenDoc, err := store.saveWorkspaceDocument(ctx, project.ProjectID, enDoc.Path, enDoc.SHA256, strings.Replace(enDoc.Content, "experiment_plot.png", "nonexistent_plot.png", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	brokenRoute := "http://127.0.0.1" + projectsPath + "/" + project.ProjectID + "/files/versions/" + brokenDoc.VersionID + "/latex"
+	bReq := httptest.NewRequestWithContext(ctx, http.MethodPost, brokenRoute, strings.NewReader(`{"preset":"en_conference","compilePdf":true}`))
+	bReq.Header.Set("Content-Type", "application/json")
+	bRec := httptest.NewRecorder()
+	handler.ServeHTTP(bRec, bReq)
+	var bResp latexExportResponse
+	if err := json.Unmarshal(bRec.Body.Bytes(), &bResp); err != nil {
+		t.Fatal(err)
+	}
+	if bResp.Compiled || bResp.LastGoodPDF == nil || bResp.LastGoodPDF.ArtifactID != resp.ArtifactID {
+		t.Fatalf("real xelatex missing image should fail and preserve lastGoodPdf: %+v", bResp)
+	}
+	hasSourceLine8 := false
+	for _, d := range bResp.Diagnostics {
+		if d.SourceLine == 8 {
+			hasSourceLine8 = true
+			break
+		}
+	}
+	if !hasSourceLine8 {
+		t.Fatalf("real xelatex missing image diagnostics missing sourceLine=8: %+v", bResp.Diagnostics)
 	}
 }
