@@ -4,11 +4,10 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"mime"
@@ -24,7 +23,24 @@ import (
 	"time"
 )
 
-const latexPDFCacheDir = "latex-pdf-cache"
+const latexPDFArtifactsSchema = `
+	CREATE TABLE latex_pdf_artifacts (
+		artifact_id TEXT NOT NULL PRIMARY KEY,
+		project_id TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+		source_version_id TEXT NOT NULL,
+		source_path TEXT NOT NULL,
+		source_sha256 TEXT NOT NULL,
+		preset TEXT NOT NULL,
+		pdf_filename TEXT NOT NULL,
+		pdf_sha256 TEXT NOT NULL,
+		pdf_size INTEGER NOT NULL,
+		created_at TEXT NOT NULL
+	);
+	CREATE INDEX latex_pdf_artifacts_latest ON latex_pdf_artifacts(project_id, source_path, created_at DESC);
+	PRAGMA user_version = 69;
+`
+
+const latexCompileTimeout = 60 * time.Second
 
 const (
 	latexPresetZhArticle       = "zh_article"
@@ -44,7 +60,22 @@ type latexExportRequest struct {
 	CompilePDF bool   `json:"compilePdf"`
 }
 
+type latexExportAsset struct {
+	OriginalRef string `json:"originalRef"`
+	ZipPath     string `json:"zipPath"`
+	SourceKind  string `json:"sourceKind"`
+	SourceID    string `json:"sourceId"`
+	SHA256      string `json:"sha256"`
+	Size        int    `json:"size"`
+}
+
+type latexBundledAsset struct {
+	latexExportAsset
+	Data []byte
+}
+
 type latexLastGoodPDF struct {
+	ArtifactID   string `json:"artifactId"`
 	VersionID    string `json:"versionId"`
 	SourcePath   string `json:"sourcePath"`
 	SourceSHA256 string `json:"sourceSha256"`
@@ -56,35 +87,26 @@ type latexLastGoodPDF struct {
 	CompiledAt   string `json:"compiledAt"`
 }
 
-type latexLastGoodRecord struct {
-	ProjectID    string `json:"projectId"`
-	VersionID    string `json:"versionId"`
-	SourcePath   string `json:"sourcePath"`
-	SourceSHA256 string `json:"sourceSha256"`
-	Preset       string `json:"preset"`
-	PdfFilename  string `json:"pdfFilename"`
-	PdfSHA256    string `json:"pdfSha256"`
-	PdfSize      int    `json:"pdfSize"`
-	CompiledAt   string `json:"compiledAt"`
-}
-
 type latexExportResponse struct {
-	VersionID    string            `json:"versionId"`
-	SourcePath   string            `json:"sourcePath"`
-	SourceSHA256 string            `json:"sourceSha256"`
-	Preset       string            `json:"preset"`
-	TexFilename  string            `json:"texFilename"`
-	TexContent   string            `json:"texContent"`
-	BibContent   string            `json:"bibContent"`
-	TexSHA256    string            `json:"texSha256"`
-	Compiled     bool              `json:"compiled"`
-	PdfFilename  string            `json:"pdfFilename,omitempty"`
-	PdfSHA256    string            `json:"pdfSha256,omitempty"`
-	PdfSize      int               `json:"pdfSize,omitempty"`
-	PdfBase64    string            `json:"pdfBase64,omitempty"`
-	CompileError string            `json:"compileError,omitempty"`
-	Diagnostics  []latexDiagnostic `json:"diagnostics,omitempty"`
-	LastGoodPDF  *latexLastGoodPDF `json:"lastGoodPdf,omitempty"`
+	VersionID    string             `json:"versionId"`
+	SourcePath   string             `json:"sourcePath"`
+	SourceSHA256 string             `json:"sourceSha256"`
+	Preset       string             `json:"preset"`
+	TexFilename  string             `json:"texFilename"`
+	TexContent   string             `json:"texContent"`
+	BibContent   string             `json:"bibContent"`
+	TexSHA256    string             `json:"texSha256"`
+	Assets       []latexExportAsset `json:"assets,omitempty"`
+	Compiled     bool               `json:"compiled"`
+	ArtifactID   string             `json:"artifactId,omitempty"`
+	PdfFilename  string             `json:"pdfFilename,omitempty"`
+	PdfSHA256    string             `json:"pdfSha256,omitempty"`
+	PdfSize      int                `json:"pdfSize,omitempty"`
+	PdfURL       string             `json:"pdfUrl,omitempty"`
+	PdfBase64    string             `json:"pdfBase64,omitempty"`
+	CompileError string             `json:"compileError,omitempty"`
+	Diagnostics  []latexDiagnostic  `json:"diagnostics,omitempty"`
+	LastGoodPDF  *latexLastGoodPDF  `json:"lastGoodPdf,omitempty"`
 }
 
 var (
@@ -139,111 +161,162 @@ func (s *Store) registerLatex(mux *http.ServeMux, latexBin string) {
 	zipRoute := route + "/zip"
 	mux.HandleFunc("POST "+zipRoute, s.handleLatexExport(latexBin, true))
 	mux.HandleFunc(zipRoute, methodNotAllowed("POST"))
+	artifactRoute := projectsPath + "/{id}/files/latex-pdfs/{artifactId}"
+	mux.HandleFunc("GET "+artifactRoute, s.handleLatexPDFArtifact)
+	mux.HandleFunc(artifactRoute, methodNotAllowed("GET, HEAD"))
 	lastGoodRoute := projectsPath + "/{id}/files/latex-pdf"
 	mux.HandleFunc("GET "+lastGoodRoute, s.handleLatexLastGoodPDF)
 	mux.HandleFunc(lastGoodRoute, methodNotAllowed("GET, HEAD"))
 }
 
-func latexLastGoodKey(projectID, filePath string) string {
-	sum := sha256.Sum256([]byte("latex-last-good-v1\x00" + projectID + "\x00" + filePath))
-	return hex.EncodeToString(sum[:])
+func latexArtifactPDFURL(projectID, artifactID string) string {
+	return fmt.Sprintf("%s/%s/files/latex-pdfs/%s",
+		projectsPath, url.PathEscape(projectID), url.PathEscape(artifactID))
 }
 
-func latexLastGoodURL(projectID, filePath string) string {
-	return fmt.Sprintf("%s/%s/files/latex-pdf?path=%s",
-		projectsPath, url.PathEscape(projectID), url.QueryEscape(filePath))
-}
-
-func (s *Store) latexLastGoodDir() string {
-	return filepath.Join(filepath.Dir(s.objectsDir), latexPDFCacheDir)
-}
-
-func (s *Store) saveLatexLastGoodPDF(projectID string, file WorkspaceFile, preset string, pdfBytes []byte) (latexLastGoodPDF, error) {
-	key := latexLastGoodKey(projectID, file.Path)
-	rec := latexLastGoodRecord{
-		ProjectID:    projectID,
+func (s *Store) saveLatexLastGoodPDF(ctx context.Context, projectID string, file WorkspaceFile, preset string, pdfBytes []byte) (latexLastGoodPDF, error) {
+	if len(pdfBytes) == 0 {
+		return latexLastGoodPDF{}, errors.New("compiled PDF is empty")
+	}
+	pdfSHA := fmt.Sprintf("%x", sha256.Sum256(pdfBytes))
+	if err := s.saveObjectBytes(pdfSHA, pdfBytes); err != nil {
+		return latexLastGoodPDF{}, fmt.Errorf("publish compiled PDF object: %w", err)
+	}
+	artifactID := rand.Text()
+	pdfFilename := pdfFilenameFor(file.Path)
+	createdAt := time.Now().UTC().Format(createdAtLayout)
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO latex_pdf_artifacts (
+			artifact_id, project_id, source_version_id, source_path, source_sha256,
+			preset, pdf_filename, pdf_sha256, pdf_size, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, artifactID, projectID, file.VersionID, file.Path, file.SHA256,
+		preset, pdfFilename, pdfSHA, len(pdfBytes), createdAt); err != nil {
+		return latexLastGoodPDF{}, fmt.Errorf("record compiled PDF artifact: %w", err)
+	}
+	return latexLastGoodPDF{
+		ArtifactID:   artifactID,
 		VersionID:    file.VersionID,
 		SourcePath:   file.Path,
 		SourceSHA256: file.SHA256,
 		Preset:       preset,
-		PdfFilename:  pdfFilenameFor(file.Path),
-		PdfSHA256:    fmt.Sprintf("%x", sha256.Sum256(pdfBytes)),
+		PdfFilename:  pdfFilename,
+		PdfSHA256:    pdfSHA,
 		PdfSize:      len(pdfBytes),
-		CompiledAt:   time.Now().UTC().Format(createdAtLayout),
-	}
-	metaRaw, err := json.Marshal(rec)
-	if err != nil {
-		return latexLastGoodPDF{}, err
-	}
-	s.latexPDFMu.Lock()
-	defer s.latexPDFMu.Unlock()
-	dir := s.latexLastGoodDir()
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return latexLastGoodPDF{}, err
-	}
-	pdfTmp := filepath.Join(dir, "."+key+".pdf.tmp")
-	if err := os.WriteFile(pdfTmp, pdfBytes, 0o600); err != nil {
-		return latexLastGoodPDF{}, err
-	}
-	if err := os.Rename(pdfTmp, filepath.Join(dir, key+".pdf")); err != nil {
-		_ = os.Remove(pdfTmp)
-		return latexLastGoodPDF{}, err
-	}
-	metaTmp := filepath.Join(dir, "."+key+".json.tmp")
-	if err := os.WriteFile(metaTmp, metaRaw, 0o600); err != nil {
-		return latexLastGoodPDF{}, err
-	}
-	if err := os.Rename(metaTmp, filepath.Join(dir, key+".json")); err != nil {
-		_ = os.Remove(metaTmp)
-		return latexLastGoodPDF{}, err
-	}
-	return latexLastGoodPDF{
-		VersionID:    rec.VersionID,
-		SourcePath:   rec.SourcePath,
-		SourceSHA256: rec.SourceSHA256,
-		Preset:       rec.Preset,
-		PdfFilename:  rec.PdfFilename,
-		PdfSHA256:    rec.PdfSHA256,
-		PdfSize:      rec.PdfSize,
-		PdfURL:       latexLastGoodURL(projectID, file.Path),
-		CompiledAt:   rec.CompiledAt,
+		PdfURL:       latexArtifactPDFURL(projectID, artifactID),
+		CompiledAt:   createdAt,
 	}, nil
 }
 
-func (s *Store) loadLatexLastGoodPDF(projectID, filePath string) (latexLastGoodPDF, []byte, bool) {
-	key := latexLastGoodKey(projectID, filePath)
-	s.latexPDFMu.Lock()
-	defer s.latexPDFMu.Unlock()
-	dir := s.latexLastGoodDir()
-	metaRaw, err := os.ReadFile(filepath.Join(dir, key+".json"))
+func scanLatexPDFArtifact(row interface{ Scan(...any) error }, projectID string) (latexLastGoodPDF, error) {
+	var rec latexLastGoodPDF
+	err := row.Scan(
+		&rec.ArtifactID, &rec.VersionID, &rec.SourcePath, &rec.SourceSHA256,
+		&rec.Preset, &rec.PdfFilename, &rec.PdfSHA256, &rec.PdfSize, &rec.CompiledAt,
+	)
+	if err != nil {
+		return latexLastGoodPDF{}, err
+	}
+	rec.PdfURL = latexArtifactPDFURL(projectID, rec.ArtifactID)
+	return rec, nil
+}
+
+func (s *Store) readVerifiedLatexPDF(rec latexLastGoodPDF) ([]byte, error) {
+	if !validObjectDigest(rec.PdfSHA256) || rec.PdfSize <= 0 {
+		return nil, errors.New("invalid latex PDF artifact metadata")
+	}
+	pdfBytes, err := s.readObject(rec.PdfSHA256)
+	if err != nil {
+		return nil, err
+	}
+	if len(pdfBytes) != rec.PdfSize || fmt.Sprintf("%x", sha256.Sum256(pdfBytes)) != rec.PdfSHA256 {
+		return nil, errors.New("stored latex PDF object digest mismatch")
+	}
+	return pdfBytes, nil
+}
+
+func (s *Store) loadLatexPDFArtifact(ctx context.Context, projectID, artifactID string) (latexLastGoodPDF, []byte, error) {
+	rec, err := scanLatexPDFArtifact(s.db.QueryRowContext(ctx, `
+		SELECT artifact_id, source_version_id, source_path, source_sha256,
+		       preset, pdf_filename, pdf_sha256, pdf_size, created_at
+		FROM latex_pdf_artifacts
+		WHERE project_id = ? AND artifact_id = ?
+	`, projectID, artifactID), projectID)
+	if err != nil {
+		return latexLastGoodPDF{}, nil, err
+	}
+	pdfBytes, err := s.readVerifiedLatexPDF(rec)
+	if err != nil {
+		return latexLastGoodPDF{}, nil, err
+	}
+	return rec, pdfBytes, nil
+}
+
+func (s *Store) loadLatexLastGoodPDF(ctx context.Context, projectID, filePath string) (latexLastGoodPDF, []byte, bool) {
+	rec, err := scanLatexPDFArtifact(s.db.QueryRowContext(ctx, `
+		SELECT artifact_id, source_version_id, source_path, source_sha256,
+		       preset, pdf_filename, pdf_sha256, pdf_size, created_at
+		FROM latex_pdf_artifacts
+		WHERE project_id = ? AND source_path = ?
+		ORDER BY created_at DESC, rowid DESC
+		LIMIT 1
+	`, projectID, filePath), projectID)
 	if err != nil {
 		return latexLastGoodPDF{}, nil, false
 	}
-	var rec latexLastGoodRecord
-	if err := json.Unmarshal(metaRaw, &rec); err != nil {
+	pdfBytes, err := s.readVerifiedLatexPDF(rec)
+	if err != nil {
 		return latexLastGoodPDF{}, nil, false
 	}
-	if rec.ProjectID != projectID || rec.SourcePath != filePath || !validObjectDigest(rec.PdfSHA256) || rec.PdfSize <= 0 {
-		return latexLastGoodPDF{}, nil, false
+	return rec, pdfBytes, true
+}
+
+func serveLatexPDFArtifact(w http.ResponseWriter, r *http.Request, artifact latexLastGoodPDF, pdfBytes []byte) {
+	expectedPDFSHA := strings.TrimSpace(r.Header.Get("X-PDF-SHA256"))
+	if expectedPDFSHA == "" {
+		expectedPDFSHA = strings.TrimSpace(r.URL.Query().Get("sha256"))
 	}
-	pdfBytes, err := os.ReadFile(filepath.Join(dir, key+".pdf"))
-	if err != nil || len(pdfBytes) != rec.PdfSize {
-		return latexLastGoodPDF{}, nil, false
+	if expectedPDFSHA != "" && !strings.EqualFold(expectedPDFSHA, artifact.PdfSHA256) {
+		writeError(w, http.StatusConflict, "PDF_MISMATCH", "请求的 PDF 摘要与当前保留的成功编译成品不一致。")
+		return
 	}
-	if fmt.Sprintf("%x", sha256.Sum256(pdfBytes)) != rec.PdfSHA256 {
-		return latexLastGoodPDF{}, nil, false
+	w.Header().Set("Content-Type", "application/pdf")
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": artifact.PdfFilename}))
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Artifact-ID", artifact.ArtifactID)
+	w.Header().Set("X-Source-Version-ID", artifact.VersionID)
+	w.Header().Set("X-Source-SHA256", artifact.SourceSHA256)
+	w.Header().Set("X-PDF-SHA256", artifact.PdfSHA256)
+	w.Header().Set("Content-Length", strconv.Itoa(len(pdfBytes)))
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(pdfBytes)
 	}
-	return latexLastGoodPDF{
-		VersionID:    rec.VersionID,
-		SourcePath:   rec.SourcePath,
-		SourceSHA256: rec.SourceSHA256,
-		Preset:       rec.Preset,
-		PdfFilename:  rec.PdfFilename,
-		PdfSHA256:    rec.PdfSHA256,
-		PdfSize:      rec.PdfSize,
-		PdfURL:       latexLastGoodURL(projectID, filePath),
-		CompiledAt:   rec.CompiledAt,
-	}, pdfBytes, true
+}
+
+func (s *Store) handleLatexPDFArtifact(w http.ResponseWriter, r *http.Request) {
+	ctx, projectID, artifactID := r.Context(), r.PathValue("id"), strings.TrimSpace(r.PathValue("artifactId"))
+	if _, err := s.getProject(ctx, projectID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "项目不存在。")
+			return
+		}
+		writeStoreError(w, "read project for latex pdf artifact", err)
+		return
+	}
+	if artifactID == "" {
+		writeError(w, http.StatusBadRequest, "INVALID_INPUT", "请提供有效的 PDF 成品编号。")
+		return
+	}
+	artifact, pdfBytes, err := s.loadLatexPDFArtifact(ctx, projectID, artifactID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "未找到对应的不可变 PDF 成品。")
+			return
+		}
+		writeStoreError(w, "read immutable latex pdf artifact", err)
+		return
+	}
+	serveLatexPDFArtifact(w, r, artifact, pdfBytes)
 }
 
 func (s *Store) handleLatexLastGoodPDF(w http.ResponseWriter, r *http.Request) {
@@ -261,29 +334,12 @@ func (s *Store) handleLatexLastGoodPDF(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_INPUT", "请提供有效的工作区稿件路径。")
 		return
 	}
-	lastGood, pdfBytes, ok := s.loadLatexLastGoodPDF(projectID, filePath)
+	lastGood, pdfBytes, ok := s.loadLatexLastGoodPDF(ctx, projectID, filePath)
 	if !ok {
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "当前稿件尚无成功编译的 PDF 成品。")
 		return
 	}
-	expectedPDFSHA := strings.TrimSpace(r.Header.Get("X-PDF-SHA256"))
-	if expectedPDFSHA == "" {
-		expectedPDFSHA = strings.TrimSpace(r.URL.Query().Get("sha256"))
-	}
-	if expectedPDFSHA != "" && !strings.EqualFold(expectedPDFSHA, lastGood.PdfSHA256) {
-		writeError(w, http.StatusConflict, "PDF_MISMATCH", "请求的 PDF 摘要与当前保留的成功编译成品不一致。")
-		return
-	}
-	w.Header().Set("Content-Type", "application/pdf")
-	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": lastGood.PdfFilename}))
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Source-Version-ID", lastGood.VersionID)
-	w.Header().Set("X-Source-SHA256", lastGood.SourceSHA256)
-	w.Header().Set("X-PDF-SHA256", lastGood.PdfSHA256)
-	w.Header().Set("Content-Length", strconv.Itoa(len(pdfBytes)))
-	if r.Method != http.MethodHead {
-		_, _ = w.Write(pdfBytes)
-	}
+	serveLatexPDFArtifact(w, r, lastGood, pdfBytes)
 }
 
 func (s *Store) handleLatexExport(latexBin string, asZip bool) http.HandlerFunc {
@@ -325,13 +381,18 @@ func (s *Store) handleLatexExport(latexBin string, asZip bool) http.HandlerFunc 
 			writeStoreError(w, "read citations for LaTeX export", err)
 			return
 		}
+		resolver, err := s.newLatexAssetResolver(ctx, projectID, doc.Path)
+		if err != nil {
+			writeStoreError(w, "load project assets for LaTeX export", err)
+			return
+		}
 		bibContent := bibliography(citations)
-		texContent, lineMap := renderMarkdownToLatex(doc, preset, bibContent)
+		texContent, lineMap, bundledAssets, assetDiags := renderMarkdownToLatex(doc, preset, bibContent, resolver)
 		texName := texFilenameFor(file.Path)
 		texDigest := fmt.Sprintf("%x", sha256.Sum256([]byte(texContent)))
 
 		if asZip {
-			zipBytes, err := buildLatexZip(texName, texContent, bibContent)
+			zipBytes, err := buildLatexZip(texName, texContent, bibContent, bundledAssets)
 			if err != nil {
 				writeStoreError(w, "build LaTeX ZIP", err)
 				return
@@ -347,6 +408,11 @@ func (s *Store) handleLatexExport(latexBin string, asZip bool) http.HandlerFunc 
 			return
 		}
 
+		exportAssets := make([]latexExportAsset, 0, len(bundledAssets))
+		for _, a := range bundledAssets {
+			exportAssets = append(exportAssets, a.latexExportAsset)
+		}
+
 		resp := latexExportResponse{
 			VersionID:    file.VersionID,
 			SourcePath:   file.Path,
@@ -356,10 +422,14 @@ func (s *Store) handleLatexExport(latexBin string, asZip bool) http.HandlerFunc 
 			TexContent:   texContent,
 			BibContent:   bibContent,
 			TexSHA256:    texDigest,
+			Assets:       exportAssets,
 		}
 
 		if !input.CompilePDF {
-			if lastGood, _, ok := s.loadLatexLastGoodPDF(projectID, file.Path); ok {
+			if len(assetDiags) > 0 {
+				resp.Diagnostics = assetDiags
+			}
+			if lastGood, _, ok := s.loadLatexLastGoodPDF(ctx, projectID, file.Path); ok {
 				resp.LastGoodPDF = &lastGood
 			}
 			writeJSON(w, http.StatusOK, resp)
@@ -372,40 +442,283 @@ func (s *Store) handleLatexExport(latexBin string, asZip bool) http.HandlerFunc 
 			return
 		}
 
-		compileCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		compileCtx, cancel := context.WithTimeout(ctx, latexCompileTimeout)
 		defer cancel()
-		pdfBytes, diags, compileErr := compileLatexSource(compileCtx, latexBin, texContent, bibContent)
+		pdfBytes, diags, compileErr := compileLatexSource(compileCtx, latexBin, texContent, bibContent, bundledAssets)
 		for i := range diags {
 			if diags[i].Line >= 1 && diags[i].Line <= len(lineMap) && lineMap[diags[i].Line-1] > 0 {
 				diags[i].SourceLine = lineMap[diags[i].Line-1]
+			}
+		}
+		if len(assetDiags) > 0 {
+			diags = mergeLatexDiagnostics(diags, assetDiags)
+			if compileErr == nil {
+				compileErr = fmt.Errorf("稿件引用了 %d 个未找到或不支持的图片资源，已中止发布成品并保留上次成功编译的 PDF。", len(assetDiags))
 			}
 		}
 		resp.Diagnostics = diags
 		if compileErr != nil {
 			resp.Compiled = false
 			resp.CompileError = compileErr.Error()
-			if lastGood, _, ok := s.loadLatexLastGoodPDF(projectID, file.Path); ok {
+			if lastGood, _, ok := s.loadLatexLastGoodPDF(ctx, projectID, file.Path); ok {
 				resp.LastGoodPDF = &lastGood
 			}
 			writeJSON(w, http.StatusOK, resp)
 			return
 		}
-		resp.Compiled = true
-		resp.PdfFilename = pdfFilenameFor(file.Path)
-		resp.PdfSHA256 = fmt.Sprintf("%x", sha256.Sum256(pdfBytes))
-		resp.PdfSize = len(pdfBytes)
-		resp.PdfBase64 = base64.StdEncoding.EncodeToString(pdfBytes)
-		if savedGood, err := s.saveLatexLastGoodPDF(projectID, file, preset, pdfBytes); err == nil {
-			resp.LastGoodPDF = &savedGood
+		savedGood, err := s.saveLatexLastGoodPDF(ctx, projectID, file, preset, pdfBytes)
+		if err != nil {
+			writeStoreError(w, "save compiled LaTeX PDF artifact", err)
+			return
 		}
+		resp.Compiled = true
+		resp.ArtifactID = savedGood.ArtifactID
+		resp.PdfFilename = savedGood.PdfFilename
+		resp.PdfSHA256 = savedGood.PdfSHA256
+		resp.PdfSize = savedGood.PdfSize
+		resp.PdfURL = savedGood.PdfURL
+		resp.PdfBase64 = base64.StdEncoding.EncodeToString(pdfBytes)
+		resp.LastGoodPDF = &savedGood
 		writeJSON(w, http.StatusOK, resp)
 	}
 }
 
-func buildLatexZip(texName, texContent, bibContent string) ([]byte, error) {
+func mergeLatexDiagnostics(primary, extra []latexDiagnostic) []latexDiagnostic {
+	if len(extra) == 0 {
+		return primary
+	}
+	out := make([]latexDiagnostic, 0, len(primary)+len(extra))
+	seen := make(map[string]bool, len(primary)+len(extra))
+	for _, d := range primary {
+		key := fmt.Sprintf("%d:%d:%s", d.Line, d.SourceLine, d.Message)
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, d)
+		}
+	}
+	for _, d := range extra {
+		key := fmt.Sprintf("%d:%d:%s", d.Line, d.SourceLine, d.Message)
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+type latexAssetResolver struct {
+	store     *Store
+	docDir    string
+	materials []Material
+	files     []WorkspaceFile
+	byKey     map[string]latexBundledAsset
+	assets    []latexBundledAsset
+}
+
+func (s *Store) newLatexAssetResolver(ctx context.Context, projectID, docPath string) (*latexAssetResolver, error) {
+	materials, err := s.queryMaterials(ctx, `SELECT `+materialColumns+` FROM materials WHERE project_id = ? ORDER BY ordinal DESC`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+workspaceFileColumns+` FROM workspace_versions
+		WHERE project_id = ? AND ordinal IN (
+			SELECT MAX(ordinal) FROM workspace_versions WHERE project_id = ? GROUP BY path
+		) ORDER BY ordinal DESC`, projectID, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var files []WorkspaceFile
+	for rows.Next() {
+		f, err := scanWorkspaceFile(rows)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, f)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return &latexAssetResolver{
+		store:     s,
+		docDir:    path.Dir(docPath),
+		materials: materials,
+		files:     files,
+		byKey:     make(map[string]latexBundledAsset),
+	}, nil
+}
+
+func parseMarkdownImageTarget(raw string) string {
+	target := strings.TrimSpace(raw)
+	if strings.HasPrefix(target, "<") {
+		if end := strings.IndexByte(target, '>'); end > 1 {
+			return strings.TrimSpace(target[1:end])
+		}
+	}
+	// Strip optional Markdown title: path.png "title" or path.png 'title'
+	for _, sep := range []string{` "`, ` '`} {
+		if idx := strings.Index(target, sep); idx > 0 {
+			target = strings.TrimSpace(target[:idx])
+		}
+	}
+	return target
+}
+
+func latexSupportedImageExt(ext string) bool {
+	switch strings.ToLower(ext) {
+	case ".png", ".jpg", ".jpeg", ".pdf":
+		return true
+	default:
+		return false
+	}
+}
+
+func sanitizeLatexAssetFilename(index int, rawName, ext string) string {
+	base := strings.TrimSuffix(path.Base(strings.ReplaceAll(rawName, `\`, "/")), path.Ext(rawName))
+	var b strings.Builder
+	for _, r := range base {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
+			b.WriteRune(r)
+		case r == ' ' || r == '.':
+			b.WriteByte('-')
+		}
+		if b.Len() >= 36 {
+			break
+		}
+	}
+	clean := strings.Trim(b.String(), "-_")
+	if clean == "" {
+		clean = "asset"
+	}
+	return fmt.Sprintf("figures/fig-%02d-%s%s", index, clean, strings.ToLower(ext))
+}
+
+func (r *latexAssetResolver) resolve(rawSrc string) (latexBundledAsset, string, bool) {
+	if r == nil {
+		return latexBundledAsset{}, fmt.Sprintf("引用的图片资源 %q 未在项目资料或工作区中找到。", rawSrc), false
+	}
+	target := parseMarkdownImageTarget(rawSrc)
+	if target == "" {
+		return latexBundledAsset{}, "图片引用路径为空。", false
+	}
+	lowerTarget := strings.ToLower(target)
+	if strings.HasPrefix(lowerTarget, "http://") || strings.HasPrefix(lowerTarget, "https://") || strings.HasPrefix(lowerTarget, "data:") {
+		return latexBundledAsset{}, fmt.Sprintf("不支持在离线 LaTeX 构建中引用外部地址 %q，请先上传至项目资料或保存到工作区。", target), false
+	}
+	norm := strings.ReplaceAll(target, `\`, "/")
+	norm = strings.TrimPrefix(norm, "./")
+	norm = strings.TrimPrefix(norm, "/")
+	materialTrimmed := strings.TrimPrefix(norm, "materials/")
+	materialIDCandidate := strings.TrimPrefix(norm, "material:")
+
+	var (
+		sourceKind string
+		sourceID   string
+		origName   string
+		digest     string
+		found      bool
+	)
+
+	// 1. Exact materialId match
+	for _, m := range r.materials {
+		if m.MaterialID == materialIDCandidate || m.MaterialID == norm {
+			sourceKind, sourceID, origName, digest, found = "material", m.MaterialID, m.Name, m.SHA256, true
+			break
+		}
+	}
+	// 2. Exact material name match (with or without materials/ prefix)
+	if !found {
+		for _, m := range r.materials {
+			if m.Name == norm || m.Name == materialTrimmed {
+				sourceKind, sourceID, origName, digest, found = "material", m.MaterialID, m.Name, m.SHA256, true
+				break
+			}
+		}
+	}
+	// 3. Exact workspace path match (direct or relative to document directory)
+	if !found {
+		candidates := []string{norm}
+		if r.docDir != "" && r.docDir != "." {
+			rel := path.Clean(path.Join(r.docDir, norm))
+			if rel != norm && !strings.HasPrefix(rel, "..") {
+				candidates = append(candidates, rel)
+			}
+		}
+		for _, cand := range candidates {
+			for _, f := range r.files {
+				if f.Path == cand {
+					sourceKind, sourceID, origName, digest, found = "workspace", f.VersionID, f.Path, f.SHA256, true
+					break
+				}
+			}
+			if found {
+				break
+			}
+		}
+	}
+	// 4. Case-insensitive basename fallback against materials, then workspace files
+	if !found {
+		wantBase := strings.ToLower(path.Base(norm))
+		for _, m := range r.materials {
+			if strings.ToLower(path.Base(m.Name)) == wantBase {
+				sourceKind, sourceID, origName, digest, found = "material", m.MaterialID, m.Name, m.SHA256, true
+				break
+			}
+		}
+		if !found {
+			for _, f := range r.files {
+				if strings.ToLower(path.Base(f.Path)) == wantBase {
+					sourceKind, sourceID, origName, digest, found = "workspace", f.VersionID, f.Path, f.SHA256, true
+					break
+				}
+			}
+		}
+	}
+
+	if !found {
+		return latexBundledAsset{}, fmt.Sprintf("引用的图片资源 %q 未在项目资料或工作区中找到。", target), false
+	}
+
+	ext := strings.ToLower(path.Ext(origName))
+	if !latexSupportedImageExt(ext) {
+		return latexBundledAsset{}, fmt.Sprintf("图片资源 %q（匹配 %q）格式 %q 不受 XeLaTeX 直接支持，请转换为 PNG/JPG/PDF。", target, origName, ext), false
+	}
+
+	cacheKey := digest + ":" + ext
+	if existing, ok := r.byKey[cacheKey]; ok {
+		return existing, "", true
+	}
+
+	data, err := r.store.readObject(digest)
+	if err != nil {
+		return latexBundledAsset{}, fmt.Sprintf("无法读取图片资源 %q 的对象内容。", origName), false
+	}
+	if fmt.Sprintf("%x", sha256.Sum256(data)) != digest {
+		return latexBundledAsset{}, fmt.Sprintf("图片资源 %q 的对象摘要校验失败。", origName), false
+	}
+
+	zipPath := sanitizeLatexAssetFilename(len(r.assets)+1, origName, ext)
+	bundled := latexBundledAsset{
+		latexExportAsset: latexExportAsset{
+			OriginalRef: target,
+			ZipPath:     zipPath,
+			SourceKind:  sourceKind,
+			SourceID:    sourceID,
+			SHA256:      digest,
+			Size:        len(data),
+		},
+		Data: data,
+	}
+	r.byKey[cacheKey] = bundled
+	r.assets = append(r.assets, bundled)
+	return bundled, "", true
+}
+
+func buildLatexZip(texName, texContent, bibContent string, assets []latexBundledAsset) ([]byte, error) {
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
-	addFile := func(name, content string) error {
+	addBytes := func(name string, data []byte) error {
 		header := &zip.FileHeader{
 			Name:     name,
 			Method:   zip.Deflate,
@@ -415,14 +728,19 @@ func buildLatexZip(texName, texContent, bibContent string) ([]byte, error) {
 		if err != nil {
 			return err
 		}
-		_, err = writer.Write([]byte(content))
+		_, err = writer.Write(data)
 		return err
 	}
-	if err := addFile(texName, texContent); err != nil {
+	if err := addBytes(texName, []byte(texContent)); err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(bibContent) != "" {
-		if err := addFile("references.bib", bibContent); err != nil {
+		if err := addBytes("references.bib", []byte(bibContent)); err != nil {
+			return nil, err
+		}
+	}
+	for _, asset := range assets {
+		if err := addBytes(asset.ZipPath, asset.Data); err != nil {
 			return nil, err
 		}
 	}
@@ -432,7 +750,21 @@ func buildLatexZip(texName, texContent, bibContent string) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-func compileLatexSource(ctx context.Context, latexBin, texContent, bibContent string) ([]byte, []latexDiagnostic, error) {
+func findCompanionBibtexBin(latexBin string) string {
+	dir := filepath.Dir(latexBin)
+	if dir == "" || dir == "." {
+		return ""
+	}
+	for _, name := range []string{"bibtex.exe", "bibtex"} {
+		candidate := filepath.Join(dir, name)
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func compileLatexSource(ctx context.Context, latexBin, texContent, bibContent string, assets []latexBundledAsset) ([]byte, []latexDiagnostic, error) {
 	tmpDir, err := os.MkdirTemp("", "research-latex-*")
 	if err != nil {
 		return nil, nil, fmt.Errorf("无法创建临时编译目录。")
@@ -448,30 +780,88 @@ func compileLatexSource(ctx context.Context, latexBin, texContent, bibContent st
 			return nil, nil, fmt.Errorf("无法写入临时参考文献库。")
 		}
 	}
-
-	// 严格禁止 -shell-escape，强制传入 -no-shell-escape。
-	cmd := exec.CommandContext(ctx, latexBin,
-		"-interaction=nonstopmode",
-		"-halt-on-error",
-		"-no-shell-escape",
-		"-output-directory", tmpDir,
-		texPath,
-	)
-	cmd.Dir = tmpDir
-	var combined bytes.Buffer
-	cmd.Stdout = &combined
-	cmd.Stderr = &combined
-	runErr := cmd.Run()
-
-	logText := combined.String()
-	if fileLog, err := os.ReadFile(filepath.Join(tmpDir, "main.log")); err == nil && len(fileLog) > 0 {
-		logText = logText + "\n" + string(fileLog)
+	for _, asset := range assets {
+		destPath := filepath.Join(tmpDir, filepath.FromSlash(asset.ZipPath))
+		if err := os.MkdirAll(filepath.Dir(destPath), 0o700); err != nil {
+			return nil, nil, fmt.Errorf("无法创建临时图件目录。")
+		}
+		if err := os.WriteFile(destPath, asset.Data, 0o600); err != nil {
+			return nil, nil, fmt.Errorf("无法写入临时图件 %s。", asset.ZipPath)
+		}
 	}
-	diagnostics := parseLatexLog(logText)
 
+	runTexPass := func() (string, error) {
+		// 严格禁止 -shell-escape，强制传入 -no-shell-escape。
+		cmd := exec.CommandContext(ctx, latexBin,
+			"-interaction=nonstopmode",
+			"-halt-on-error",
+			"-no-shell-escape",
+			"-output-directory", tmpDir,
+			texPath,
+		)
+		cmd.Dir = tmpDir
+		var combined bytes.Buffer
+		cmd.Stdout = &combined
+		cmd.Stderr = &combined
+		runErr := cmd.Run()
+
+		logText := combined.String()
+		if fileLog, err := os.ReadFile(filepath.Join(tmpDir, "main.log")); err == nil && len(fileLog) > 0 {
+			logText = logText + "\n" + string(fileLog)
+		}
+		return logText, runErr
+	}
+
+	// Pass 1: initial XeLaTeX compile
+	logText, runErr := runTexPass()
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return nil, diagnostics, fmt.Errorf("LaTeX 编译超时（超过 30 秒），已中止且未修改原稿。")
+		return nil, parseLatexLog(logText), fmt.Errorf("LaTeX 编译超时（超过 %d 秒），已中止且未修改原稿。", int(latexCompileTimeout.Seconds()))
 	}
+	if runErr != nil {
+		diagnostics := parseLatexLog(logText)
+		if len(diagnostics) == 0 {
+			diagnostics = append(diagnostics, latexDiagnostic{
+				Line:    1,
+				Message: "编译器返回非零退出码，请检查 LaTeX 源码语法或本机宏包环境。",
+			})
+		}
+		return nil, diagnostics, fmt.Errorf("LaTeX 编译失败，共解析到 %d 条诊断信息，已保存稿件未被覆盖。", len(diagnostics))
+	}
+
+	// Optional BibTeX pass when references.bib and \cite are present and bibtex is available alongside latexBin
+	hasBib := strings.TrimSpace(bibContent) != "" && strings.Contains(texContent, `\cite`)
+	hasTOC := strings.Contains(texContent, `\tableofcontents`)
+	hasRef := strings.Contains(texContent, `\ref{`) || strings.Contains(texContent, `\pageref{`)
+	bibRan := false
+	if hasBib {
+		if bibtexBin := findCompanionBibtexBin(latexBin); bibtexBin != "" {
+			if _, statErr := os.Stat(filepath.Join(tmpDir, "main.aux")); statErr == nil {
+				bibCmd := exec.CommandContext(ctx, bibtexBin, "main")
+				bibCmd.Dir = tmpDir
+				var bibOut bytes.Buffer
+				bibCmd.Stdout = &bibOut
+				bibCmd.Stderr = &bibOut
+				_ = bibCmd.Run()
+				bibRan = true
+			}
+		}
+	}
+
+	// Bounded multi-pass: Pass 2 (and Pass 3 when TOC or BibTeX ran) to populate TOC, citations, and cross-references
+	if bibRan || hasTOC || hasRef {
+		logText, runErr = runTexPass()
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, parseLatexLog(logText), fmt.Errorf("LaTeX 编译超时（超过 %d 秒），已中止且未修改原稿。", int(latexCompileTimeout.Seconds()))
+		}
+		if runErr == nil && (bibRan || hasTOC) {
+			logText, runErr = runTexPass()
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return nil, parseLatexLog(logText), fmt.Errorf("LaTeX 编译超时（超过 %d 秒），已中止且未修改原稿。", int(latexCompileTimeout.Seconds()))
+			}
+		}
+	}
+
+	diagnostics := parseLatexLog(logText)
 	pdfPath := filepath.Join(tmpDir, "main.pdf")
 	pdfBytes, readErr := os.ReadFile(pdfPath)
 	if runErr != nil || readErr != nil || len(pdfBytes) == 0 {
@@ -547,12 +937,13 @@ func parseLatexLog(logText string) []latexDiagnostic {
 	return result
 }
 
-func renderMarkdownToLatex(doc WorkspaceDocument, preset, bibContent string) (string, []int) {
+func renderMarkdownToLatex(doc WorkspaceDocument, preset, bibContent string, resolver *latexAssetResolver) (string, []int, []latexBundledAsset, []latexDiagnostic) {
 	type outLine struct {
 		text    string
 		srcLine int
 	}
 	var out []outLine
+	var assetDiags []latexDiagnostic
 	emit := func(srcLine int, text string) {
 		for _, part := range strings.Split(text, "\n") {
 			out = append(out, outLine{text: part, srcLine: srcLine})
@@ -562,14 +953,62 @@ func renderMarkdownToLatex(doc WorkspaceDocument, preset, bibContent string) (st
 	lines := strings.Split(strings.ReplaceAll(doc.Content, "\r\n", "\n"), "\n")
 	title := strings.TrimSuffix(path.Base(doc.Path), path.Ext(doc.Path))
 	titleLine := 1
-	for idx, raw := range lines {
-		trimmed := strings.TrimSpace(raw)
-		if strings.HasPrefix(trimmed, "# ") {
-			title = strings.TrimSpace(strings.TrimPrefix(trimmed, "# "))
-			titleLine = idx + 1
-			break
+	hasExplicitTOC := false
+	sectionCount := 0
+	{
+		var scanFence byte
+		var scanFenceLen int
+		scanMath := false
+		titleFound := false
+		for idx, raw := range lines {
+			trimmed := strings.TrimSpace(raw)
+			if marker, length, rest, ok := fenceLine(trimmed); ok {
+				if scanFenceLen == 0 {
+					scanFence, scanFenceLen = marker, length
+				} else if marker == scanFence && length >= scanFenceLen && strings.TrimSpace(rest) == "" {
+					scanFence, scanFenceLen = 0, 0
+				}
+				continue
+			}
+			if scanFenceLen != 0 {
+				continue
+			}
+			if scanMath {
+				if trimmed == "$$" {
+					scanMath = false
+				}
+				continue
+			}
+			if trimmed == "$$" {
+				scanMath = true
+				continue
+			}
+			if !titleFound && strings.HasPrefix(trimmed, "# ") {
+				title = strings.TrimSpace(strings.TrimPrefix(trimmed, "# "))
+				titleLine = idx + 1
+				titleFound = true
+				continue
+			}
+			lowerTrim := strings.ToLower(trimmed)
+			if lowerTrim == "[toc]" || lowerTrim == "[[_toc_]]" {
+				hasExplicitTOC = true
+				continue
+			}
+			if match := paperHeading.FindStringSubmatch(trimmed); match != nil {
+				level := 0
+				for level < len(trimmed) && trimmed[level] == '#' {
+					level++
+				}
+				if level == 2 {
+					h := strings.ToLower(strings.TrimSpace(match[1]))
+					if h != "摘要" && h != "abstract" {
+						sectionCount++
+					}
+				}
+			}
 		}
 	}
+	includeAutoTOC := !hasExplicitTOC && (preset == latexPresetZhThesis || preset == latexPresetModelingContest || sectionCount >= 2)
 
 	emit(1, "% Research Workbench LaTeX Export")
 	emit(1, fmt.Sprintf("%% Source-Path: %s", doc.Path))
@@ -607,7 +1046,7 @@ func renderMarkdownToLatex(doc WorkspaceDocument, preset, bibContent string) (st
 	emit(1, "")
 	emit(1, `\begin{document}`)
 	emit(titleLine, `\maketitle`)
-	if preset == latexPresetZhThesis {
+	if includeAutoTOC {
 		emit(titleLine, `\tableofcontents`)
 	}
 	emit(1, "")
@@ -806,15 +1245,35 @@ func renderMarkdownToLatex(doc WorkspaceDocument, preset, bibContent string) (st
 
 		closeList(srcLine)
 
+		// Explicit [TOC] marker
+		if lowerTrim := strings.ToLower(trimmed); lowerTrim == "[toc]" || lowerTrim == "[[_toc_]]" {
+			closeAbstract(srcLine)
+			emit(srcLine, `\tableofcontents`)
+			continue
+		}
+
 		// Image reference ![alt](src)
 		if m := latexImagePattern.FindStringSubmatch(trimmed); m != nil {
 			alt := strings.TrimSpace(m[1])
+			rawSrc := strings.TrimSpace(m[2])
+			target := parseMarkdownImageTarget(rawSrc)
 			if alt == "" {
-				alt = path.Base(strings.TrimSpace(m[2]))
+				alt = path.Base(target)
 			}
 			emit(srcLine, `\begin{figure}[htbp]`)
 			emit(srcLine, `\centering`)
-			emit(srcLine, fmt.Sprintf(`%% \includegraphics[width=0.8\linewidth]{%s}`, strings.TrimSpace(m[2])))
+			if asset, reason, ok := resolver.resolve(rawSrc); ok {
+				emit(srcLine, fmt.Sprintf(`%% Asset-SHA256: %s (%s:%s)`, asset.SHA256, asset.SourceKind, asset.SourceID))
+				emit(srcLine, fmt.Sprintf(`\includegraphics[width=0.82\linewidth]{%s}`, asset.ZipPath))
+			} else {
+				texLine := len(out) + 1
+				emit(srcLine, fmt.Sprintf(`\includegraphics[width=0.82\linewidth]{%s}`, target))
+				assetDiags = append(assetDiags, latexDiagnostic{
+					Line:       texLine,
+					SourceLine: srcLine,
+					Message:    reason,
+				})
+			}
 			emit(srcLine, fmt.Sprintf(`\caption{%s}`, formatLatexInline(alt)))
 			emit(srcLine, `\end{figure}`)
 			continue
@@ -862,7 +1321,11 @@ func renderMarkdownToLatex(doc WorkspaceDocument, preset, bibContent string) (st
 		tex.WriteString(entry.text)
 		tex.WriteByte('\n')
 	}
-	return tex.String(), lineMap
+	var assets []latexBundledAsset
+	if resolver != nil {
+		assets = resolver.assets
+	}
+	return tex.String(), lineMap, assets, assetDiags
 }
 
 func splitMarkdownTableRow(row string) []string {

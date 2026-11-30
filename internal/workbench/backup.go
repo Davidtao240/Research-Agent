@@ -195,6 +195,10 @@ func backupInventory(ctx context.Context, databasePath string) (int, []backupFil
 		objectSources += `
 			UNION ALL SELECT sha256, size FROM script_run_artifacts`
 	}
+	if version >= 69 {
+		objectSources += `
+			UNION ALL SELECT pdf_sha256 AS sha256, pdf_size AS size FROM latex_pdf_artifacts`
+	}
 	rows, err := db.QueryContext(ctx, `SELECT
 		CASE WHEN typeof(sha256) = 'text' AND octet_length(sha256) IN (64, 128) THEN sha256 ELSE '' END,
 		CASE WHEN typeof(size) = 'integer' THEN size ELSE -1 END
