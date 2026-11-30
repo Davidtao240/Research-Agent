@@ -116,6 +116,7 @@ var (
 	latexErrLinePattern     = regexp.MustCompile(`^l\.(\d+)\b(.*)$`)
 	latexFileLineErrPattern = regexp.MustCompile(`^[^:\r\n]+\.tex:(\d+):\s*(.+)$`)
 	latexWarnLinePattern    = regexp.MustCompile(`(?:LaTeX|Package\s+\S+)\s+Warning:\s*(.+?)\s+on input line (\d+)\.?`)
+	latexCitationWarning    = regexp.MustCompile(`(?m)^LaTeX Warning: (?:Citation |There were undefined citations\.)`)
 	latexTextEscapes        = strings.NewReplacer(
 		`\`, `\textbackslash{}`,
 		`{`, `\{`,
@@ -442,21 +443,22 @@ func (s *Store) handleLatexExport(latexBin string, asZip bool) http.HandlerFunc 
 			return
 		}
 
-		compileCtx, cancel := context.WithTimeout(ctx, latexCompileTimeout)
-		defer cancel()
-		pdfBytes, diags, compileErr := compileLatexSource(compileCtx, latexBin, texContent, bibContent, bundledAssets)
-		for i := range diags {
-			if diags[i].Line >= 1 && diags[i].Line <= len(lineMap) && lineMap[diags[i].Line-1] > 0 {
-				diags[i].SourceLine = lineMap[diags[i].Line-1]
-			}
-		}
+		var pdfBytes []byte
+		var compileErr error
 		if len(assetDiags) > 0 {
-			diags = mergeLatexDiagnostics(diags, assetDiags)
-			if compileErr == nil {
-				compileErr = fmt.Errorf("稿件引用了 %d 个未找到或不支持的图片资源，已中止发布成品并保留上次成功编译的 PDF。", len(assetDiags))
+			resp.Diagnostics = assetDiags
+			compileErr = fmt.Errorf("稿件引用了 %d 个未找到或不支持的图片资源，已中止 PDF 编译。", len(assetDiags))
+		} else {
+			compileCtx, cancel := context.WithTimeout(ctx, latexCompileTimeout)
+			defer cancel()
+			pdfBytes, resp.Diagnostics, compileErr = compileLatexSource(compileCtx, latexBin, texContent, bibContent, bundledAssets)
+			for i := range resp.Diagnostics {
+				d := &resp.Diagnostics[i]
+				if d.Line >= 1 && d.Line <= len(lineMap) && lineMap[d.Line-1] > 0 {
+					d.SourceLine = lineMap[d.Line-1]
+				}
 			}
 		}
-		resp.Diagnostics = diags
 		if compileErr != nil {
 			resp.Compiled = false
 			resp.CompileError = compileErr.Error()
@@ -481,29 +483,6 @@ func (s *Store) handleLatexExport(latexBin string, asZip bool) http.HandlerFunc 
 		resp.LastGoodPDF = &savedGood
 		writeJSON(w, http.StatusOK, resp)
 	}
-}
-
-func mergeLatexDiagnostics(primary, extra []latexDiagnostic) []latexDiagnostic {
-	if len(extra) == 0 {
-		return primary
-	}
-	out := make([]latexDiagnostic, 0, len(primary)+len(extra))
-	seen := make(map[string]bool, len(primary)+len(extra))
-	for _, d := range primary {
-		key := fmt.Sprintf("%d:%d:%s", d.Line, d.SourceLine, d.Message)
-		if !seen[key] {
-			seen[key] = true
-			out = append(out, d)
-		}
-	}
-	for _, d := range extra {
-		key := fmt.Sprintf("%d:%d:%s", d.Line, d.SourceLine, d.Message)
-		if !seen[key] {
-			seen[key] = true
-			out = append(out, d)
-		}
-	}
-	return out
 }
 
 type latexAssetResolver struct {
@@ -607,10 +586,9 @@ func (r *latexAssetResolver) resolve(rawSrc string) (latexBundledAsset, string, 
 		return latexBundledAsset{}, fmt.Sprintf("不支持在离线 LaTeX 构建中引用外部地址 %q，请先上传至项目资料或保存到工作区。", target), false
 	}
 	norm := strings.ReplaceAll(target, `\`, "/")
-	norm = strings.TrimPrefix(norm, "./")
-	norm = strings.TrimPrefix(norm, "/")
-	materialTrimmed := strings.TrimPrefix(norm, "materials/")
-	materialIDCandidate := strings.TrimPrefix(norm, "material:")
+	materialID, byMaterialID := strings.CutPrefix(norm, "material:")
+	materialName, byMaterialName := strings.CutPrefix(norm, "materials/")
+	bareName := !byMaterialID && !strings.Contains(norm, "/")
 
 	var (
 		sourceKind string
@@ -620,32 +598,36 @@ func (r *latexAssetResolver) resolve(rawSrc string) (latexBundledAsset, string, 
 		found      bool
 	)
 
-	// 1. Exact materialId match
-	for _, m := range r.materials {
-		if m.MaterialID == materialIDCandidate || m.MaterialID == norm {
-			sourceKind, sourceID, origName, digest, found = "material", m.MaterialID, m.Name, m.SHA256, true
-			break
-		}
-	}
-	// 2. Exact material name match (with or without materials/ prefix)
-	if !found {
+	// Material selectors are exact. Bare names retain the legacy lookup order.
+	if byMaterialID || bareName {
 		for _, m := range r.materials {
-			if m.Name == norm || m.Name == materialTrimmed {
+			if m.MaterialID == materialID {
 				sourceKind, sourceID, origName, digest, found = "material", m.MaterialID, m.Name, m.SHA256, true
 				break
 			}
 		}
 	}
-	// 3. Exact workspace path match (direct or relative to document directory)
-	if !found {
-		candidates := []string{norm}
-		if r.docDir != "" && r.docDir != "." {
-			rel := path.Clean(path.Join(r.docDir, norm))
-			if rel != norm && !strings.HasPrefix(rel, "..") {
-				candidates = append(candidates, rel)
+	if !found && (byMaterialName || bareName) {
+		for _, m := range r.materials {
+			if m.Name == materialName {
+				sourceKind, sourceID, origName, digest, found = "material", m.MaterialID, m.Name, m.SHA256, true
+				break
 			}
 		}
+	}
+	if !found && !byMaterialID {
+		// Unqualified paths keep the workspace-root-first order; dot paths are document-relative.
+		var candidates []string
+		if !strings.HasPrefix(norm, "./") && !strings.HasPrefix(norm, "../") {
+			candidates = append(candidates, path.Clean(strings.TrimPrefix(norm, "/")))
+		}
+		if !path.IsAbs(norm) {
+			candidates = append(candidates, path.Join(r.docDir, norm))
+		}
 		for _, cand := range candidates {
+			if !validWorkspacePath(cand) {
+				continue
+			}
 			for _, f := range r.files {
 				if f.Path == cand {
 					sourceKind, sourceID, origName, digest, found = "workspace", f.VersionID, f.Path, f.SHA256, true
@@ -657,8 +639,8 @@ func (r *latexAssetResolver) resolve(rawSrc string) (latexBundledAsset, string, 
 			}
 		}
 	}
-	// 4. Case-insensitive basename fallback against materials, then workspace files
-	if !found {
+	// Only a bare name may fall back to a case-insensitive basename match.
+	if !found && bareName {
 		wantBase := strings.ToLower(path.Base(norm))
 		for _, m := range r.materials {
 			if strings.ToLower(path.Base(m.Name)) == wantBase {
@@ -751,17 +733,18 @@ func buildLatexZip(texName, texContent, bibContent string, assets []latexBundled
 }
 
 func findCompanionBibtexBin(latexBin string) string {
-	dir := filepath.Dir(latexBin)
-	if dir == "" || dir == "." {
-		return ""
-	}
-	for _, name := range []string{"bibtex.exe", "bibtex"} {
-		candidate := filepath.Join(dir, name)
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-			return candidate
+	if compiler, err := exec.LookPath(latexBin); err == nil {
+		if dir, err := filepath.Abs(filepath.Dir(compiler)); err == nil {
+			if bibtex, err := exec.LookPath(filepath.Join(dir, "bibtex")); err == nil {
+				return bibtex
+			}
 		}
 	}
-	return ""
+	bibtex, err := exec.LookPath("bibtex")
+	if err != nil {
+		return ""
+	}
+	return bibtex
 }
 
 func compileLatexSource(ctx context.Context, latexBin, texContent, bibContent string, assets []latexBundledAsset) ([]byte, []latexDiagnostic, error) {
@@ -828,32 +811,55 @@ func compileLatexSource(ctx context.Context, latexBin, texContent, bibContent st
 		return nil, diagnostics, fmt.Errorf("LaTeX 编译失败，共解析到 %d 条诊断信息，已保存稿件未被覆盖。", len(diagnostics))
 	}
 
-	// Optional BibTeX pass when references.bib and \cite are present and bibtex is available alongside latexBin
-	hasBib := strings.TrimSpace(bibContent) != "" && strings.Contains(texContent, `\cite`)
-	hasTOC := strings.Contains(texContent, `\tableofcontents`)
-	hasRef := strings.Contains(texContent, `\ref{`) || strings.Contains(texContent, `\pageref{`)
-	bibRan := false
-	if hasBib {
-		if bibtexBin := findCompanionBibtexBin(latexBin); bibtexBin != "" {
-			if _, statErr := os.Stat(filepath.Join(tmpDir, "main.aux")); statErr == nil {
-				bibCmd := exec.CommandContext(ctx, bibtexBin, "main")
-				bibCmd.Dir = tmpDir
-				var bibOut bytes.Buffer
-				bibCmd.Stdout = &bibOut
-				bibCmd.Stderr = &bibOut
-				_ = bibCmd.Run()
-				bibRan = true
+	bibFailure := func(message string) ([]byte, []latexDiagnostic, error) {
+		diagnostics := parseLatexLog(logText)
+		line := 1
+		for _, diagnostic := range diagnostics {
+			if strings.HasPrefix(diagnostic.Message, "警告：Citation ") {
+				line = diagnostic.Line
+				break
 			}
+		}
+		return nil, append(diagnostics, latexDiagnostic{Line: line, Message: message}), errors.New(message)
+	}
+
+	// XeLaTeX records active citations in its auxiliary file. A literal \cite in a listing is not a citation.
+	aux, auxErr := os.ReadFile(filepath.Join(tmpDir, "main.aux"))
+	hasCitations := bytes.HasPrefix(aux, []byte(`\citation{`)) || bytes.Contains(aux, []byte("\n\\citation{"))
+	if !hasCitations && latexCitationWarning.MatchString(logText) {
+		return bibFailure("BibTeX 无法处理引文：XeLaTeX 辅助文件缺少可用的引文记录。")
+	}
+	if hasCitations {
+		if auxErr != nil || strings.TrimSpace(bibContent) == "" {
+			return bibFailure("BibTeX 无法处理引文：缺少可用的辅助文件或参考文献库。")
+		}
+		bibtexBin := findCompanionBibtexBin(latexBin)
+		if bibtexBin == "" {
+			return bibFailure("未找到 BibTeX，请安装 BibTeX 并将其放在 XeLaTeX 同一目录或加入 PATH。")
+		}
+		bibCmd := exec.CommandContext(ctx, bibtexBin, "main")
+		bibCmd.Dir = tmpDir
+		if err := bibCmd.Run(); err != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return bibFailure("BibTeX 处理参考文献超时，已中止 PDF 编译。")
+			}
+			return bibFailure("BibTeX 处理参考文献失败，请检查文献条目及本机 BibTeX 安装。")
+		}
+		bbl, err := os.ReadFile(filepath.Join(tmpDir, "main.bbl"))
+		if err != nil || len(bytes.TrimSpace(bbl)) == 0 {
+			return bibFailure("BibTeX 未生成可用的参考文献，请检查文献条目和引用键。")
 		}
 	}
 
-	// Bounded multi-pass: Pass 2 (and Pass 3 when TOC or BibTeX ran) to populate TOC, citations, and cross-references
-	if bibRan || hasTOC || hasRef {
+	hasTOC := strings.Contains(texContent, `\tableofcontents`)
+	hasRef := strings.Contains(texContent, `\ref{`) || strings.Contains(texContent, `\pageref{`)
+	// Bounded multi-pass to populate TOC, citations, and cross-references.
+	if hasCitations || hasTOC || hasRef {
 		logText, runErr = runTexPass()
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return nil, parseLatexLog(logText), fmt.Errorf("LaTeX 编译超时（超过 %d 秒），已中止且未修改原稿。", int(latexCompileTimeout.Seconds()))
 		}
-		if runErr == nil && (bibRan || hasTOC) {
+		if runErr == nil && (hasCitations || hasTOC) {
 			logText, runErr = runTexPass()
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				return nil, parseLatexLog(logText), fmt.Errorf("LaTeX 编译超时（超过 %d 秒），已中止且未修改原稿。", int(latexCompileTimeout.Seconds()))
@@ -861,6 +867,9 @@ func compileLatexSource(ctx context.Context, latexBin, texContent, bibContent st
 		}
 	}
 
+	if runErr == nil && latexCitationWarning.MatchString(logText) {
+		return bibFailure("BibTeX 处理后仍有未解析的引文，请检查引用键是否存在于参考文献库。")
+	}
 	diagnostics := parseLatexLog(logText)
 	pdfPath := filepath.Join(tmpDir, "main.pdf")
 	pdfBytes, readErr := os.ReadFile(pdfPath)
@@ -1267,7 +1276,7 @@ func renderMarkdownToLatex(doc WorkspaceDocument, preset, bibContent string, res
 				emit(srcLine, fmt.Sprintf(`\includegraphics[width=0.82\linewidth]{%s}`, asset.ZipPath))
 			} else {
 				texLine := len(out) + 1
-				emit(srcLine, fmt.Sprintf(`\includegraphics[width=0.82\linewidth]{%s}`, target))
+				emit(srcLine, `\PackageError{research-workbench}{Unresolved figure asset}{Fix the manuscript image reference and export again.}`)
 				assetDiags = append(assetDiags, latexDiagnostic{
 					Line:       texLine,
 					SourceLine: srcLine,

@@ -361,20 +361,19 @@ func TestLatexExportPreservesLastGoodPDFOnCompileFailure(t *testing.T) {
 		t.Fatalf("expected v1 compile to record lastGoodPdf, got: %+v", resp1)
 	}
 
-	// Step 2: Save v2 (e.g. referencing missing image) and fail compilation
-	v2, err := store.saveWorkspaceDocument(ctx, project.ProjectID, v1.Path, v1.SHA256, "# 第二版论文\n\n## 实验\n![实验图](missing.png)\n")
+	// Step 2: Save v2 with an explicit path that has a same-named project material.
+	if _, _, err := store.saveMaterial(ctx, project.ProjectID, "chart.png", bytes.NewReader(makeTestPNGBytes(t, 1, 2, 3))); err != nil {
+		t.Fatal(err)
+	}
+	v2, err := store.saveWorkspaceDocument(ctx, project.ProjectID, v1.Path, v1.SHA256, "# 第二版论文\n\n## 实验\n![实验图](./chart.png)\n")
 	if err != nil {
 		t.Fatal(err)
 	}
-	failStub := createLatexStubScript(t, "fake-xelatex-missing-img",
-		"echo ! LaTeX Error: File 'missing.png' not found.\r\necho l.18 \\includegraphics{missing.png}\r\nexit /b 1",
-		"echo \"! LaTeX Error: File 'missing.png' not found.\"\necho 'l.18 \\includegraphics{missing.png}'\nexit 1",
-	)
 	v2Route := "http://127.0.0.1" + projectsPath + "/" + project.ProjectID + "/files/versions/" + v2.VersionID + "/latex"
 	req2 := httptest.NewRequestWithContext(ctx, http.MethodPost, v2Route, strings.NewReader(`{"preset":"zh_article","compilePdf":true}`))
 	req2.Header.Set("Content-Type", "application/json")
 	rec2 := httptest.NewRecorder()
-	failHandler := NewHandler(store, nil, HandlerConfig{LatexBin: failStub})
+	failHandler := NewHandler(store, nil, HandlerConfig{LatexBin: okStub})
 	failHandler.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("v2 compile failure returned %d: %s", rec2.Code, rec2.Body)
@@ -383,8 +382,10 @@ func TestLatexExportPreservesLastGoodPDFOnCompileFailure(t *testing.T) {
 	if err := json.Unmarshal(rec2.Body.Bytes(), &resp2); err != nil {
 		t.Fatal(err)
 	}
-	if resp2.Compiled || resp2.CompileError == "" || len(resp2.Diagnostics) == 0 || resp2.Diagnostics[0].Line != 18 || !strings.Contains(resp2.Diagnostics[0].Message, "missing.png") {
-		t.Fatalf("expected structured missing-image diagnostics, got: %+v", resp2)
+	if resp2.Compiled || resp2.ArtifactID != "" || resp2.CompileError == "" || len(resp2.Assets) != 0 || len(resp2.Diagnostics) != 1 ||
+		resp2.Diagnostics[0].SourceLine != 4 || !strings.Contains(resp2.Diagnostics[0].Message, "./chart.png") ||
+		strings.Contains(resp2.TexContent, `\includegraphics`) {
+		t.Fatalf("expected unresolved explicit image path and source-line diagnostic, got: %+v", resp2)
 	}
 	if resp2.LastGoodPDF == nil || resp2.LastGoodPDF.VersionID != v1.VersionID || resp2.LastGoodPDF.SourceSHA256 != v1.SHA256 || resp2.LastGoodPDF.PdfSHA256 != resp1.PdfSHA256 {
 		t.Fatalf("expected lastGoodPdf to preserve v1 artifact, got: %+v", resp2.LastGoodPDF)
@@ -481,13 +482,17 @@ func TestLatexAssetBundlingMultiPassAndMissingDiagnostics(t *testing.T) {
 		"# 含图件与目录的测试论文",
 		"",
 		"## 摘要",
-		"测试公式 $a^2 + b^2 = c^2$ 与引用 [@" + citeKey + "]。",
+		"测试公式 $a^2 + b^2 = c^2$。",
 		"",
 		"## 引言",
 		"实验结构如下：",
 		"![实验框架图](materials/chart.png)",
 		"",
 		"## 实验结果",
+		"```text",
+		"citation example \\cite{" + citeKey + "}",
+		"```",
+		"",
 		"$$",
 		"\\int_0^1 x^2 dx = \\frac{1}{3}",
 		"$$",
@@ -602,6 +607,37 @@ func TestLatexAssetBundlingMultiPassAndMissingDiagnostics(t *testing.T) {
 	}
 	if resp2.LastGoodPDF == nil || resp2.LastGoodPDF.ArtifactID != resp1.ArtifactID || resp2.LastGoodPDF.PdfSHA256 != resp1.PdfSHA256 {
 		t.Fatalf("expected v1 immutable lastGoodPdf to be preserved, got: %+v", resp2.LastGoodPDF)
+	}
+}
+
+func TestLatexCompileReportsBibTeXFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name, windows, unix, want string
+	}{
+		{"missing", "", "", "未找到 BibTeX"},
+		{"nonzero exit despite bibliography output", "echo partial>main.bbl\r\nexit /b 2", "echo partial > main.bbl\nexit 2", "BibTeX 处理参考文献失败"},
+		{"zero exit without bibliography output", "exit /b 0", "exit 0", "BibTeX 未生成可用的参考文献"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := createLatexStubScript(t, "fake-xelatex",
+				"echo \\citation{some-key}>main.aux\r\necho %%PDF-1.4 incomplete>main.pdf",
+				"printf '%s\\n' '\\citation{some-key}' > main.aux\nprintf '%%PDF-1.4 incomplete' > main.pdf",
+			)
+			t.Setenv("PATH", filepath.Dir(stub))
+			if tc.windows != "" {
+				bibName, body := "bibtex", "#!/bin/sh\n"+tc.unix+"\n"
+				if runtime.GOOS == "windows" {
+					bibName, body = "bibtex.cmd", "@echo off\r\n"+tc.windows+"\r\n"
+				}
+				if err := os.WriteFile(filepath.Join(filepath.Dir(stub), bibName), []byte(body), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pdf, diags, err := compileLatexSource(t.Context(), stub, `\cite{some-key}`, "@misc{some-key, title={A title}}", nil)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || len(pdf) != 0 || len(diags) == 0 || !strings.Contains(diags[len(diags)-1].Message, tc.want) {
+				t.Fatalf("expected %q and no PDF, got err=%v, pdf=%q, diagnostics=%+v", tc.want, err, pdf, diags)
+			}
+		})
 	}
 }
 
@@ -884,40 +920,57 @@ func TestLatexRealXeLaTeXDeliveryWithImageCiteTOC(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if !resp.Compiled || resp.PdfSize < 1024 || resp.ArtifactID == "" || resp.PdfURL == "" {
+	if !resp.Compiled || resp.PdfSize < 1024 || resp.ArtifactID == "" || resp.PdfURL == "" || resp.LastGoodPDF == nil || len(resp.Diagnostics) != 0 {
 		t.Fatalf("real xelatex en_conference failed: compiled=%v err=%q diags=%+v size=%d", resp.Compiled, resp.CompileError, resp.Diagnostics, resp.PdfSize)
 	}
 	pdfData, err := base64.StdEncoding.DecodeString(resp.PdfBase64)
-	if err != nil || !bytes.HasPrefix(pdfData, []byte("%PDF-")) {
-		t.Fatalf("invalid PDF output from real xelatex: err=%v len=%d", err, len(pdfData))
+	if err != nil || len(pdfData) != resp.PdfSize || len(resp.Assets) != 1 ||
+		!bytes.HasPrefix(pdfData, []byte("%PDF-")) || !bytes.HasSuffix(bytes.TrimSpace(pdfData), []byte("%%EOF")) {
+		t.Fatalf("invalid output from real xelatex: err=%v len=%d assets=%+v", err, len(pdfData), resp.Assets)
 	}
 	t.Logf("real XeLaTeX en_conference succeeded: artifactId=%s pdfSize=%d sha256=%s assets=%d", resp.ArtifactID, resp.PdfSize, resp.PdfSHA256[:12], len(resp.Assets))
 
-	// Also verify missing image fails cleanly in real XeLaTeX with exact sourceLine=8 while preserving lastGoodPdf
-	brokenDoc, err := store.saveWorkspaceDocument(ctx, project.ProjectID, enDoc.Path, enDoc.SHA256, strings.Replace(enDoc.Content, "experiment_plot.png", "nonexistent_plot.png", 1))
-	if err != nil {
-		t.Fatal(err)
+	baseSHA := enDoc.SHA256
+	for _, tc := range []struct {
+		name, from, to, diagnostic string
+		sourceLine                 int
+	}{
+		{"missing explicit image", "experiment_plot.png", "other/experiment_plot.png", "other/experiment_plot.png", 8},
+		{"unresolved citation", "[@" + citeKey + "]", "[@" + citeKey + "; @unknown-reference]", "BibTeX", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			brokenDoc, err := store.saveWorkspaceDocument(ctx, project.ProjectID, enDoc.Path, baseSHA, strings.Replace(enDoc.Content, tc.from, tc.to, 1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			baseSHA = brokenDoc.SHA256
+			brokenRoute := "http://127.0.0.1" + projectsPath + "/" + project.ProjectID + "/files/versions/" + brokenDoc.VersionID + "/latex"
+			bReq := httptest.NewRequestWithContext(ctx, http.MethodPost, brokenRoute, strings.NewReader(`{"preset":"en_conference","compilePdf":true}`))
+			bReq.Header.Set("Content-Type", "application/json")
+			bRec := httptest.NewRecorder()
+			handler.ServeHTTP(bRec, bReq)
+			var broken latexExportResponse
+			if err := json.Unmarshal(bRec.Body.Bytes(), &broken); err != nil || bRec.Code != http.StatusOK {
+				t.Fatalf("broken compile returned %d: %s (decode error %v)", bRec.Code, bRec.Body, err)
+			}
+			if broken.Compiled || broken.ArtifactID != "" || broken.PdfBase64 != "" || broken.CompileError == "" ||
+				broken.LastGoodPDF == nil || *broken.LastGoodPDF != *resp.LastGoodPDF {
+				t.Fatalf("expected failed compile to preserve original receipt, got compiled=%v artifact=%q error=%q lastGood=%+v", broken.Compiled, broken.ArtifactID, broken.CompileError, broken.LastGoodPDF)
+			}
+			for _, d := range broken.Diagnostics {
+				if strings.Contains(d.Message, tc.diagnostic) && (tc.sourceLine == 0 || d.SourceLine == tc.sourceLine) {
+					return
+				}
+			}
+			t.Fatalf("missing %q diagnostic at source line %d: %+v", tc.diagnostic, tc.sourceLine, broken.Diagnostics)
+		})
 	}
-	brokenRoute := "http://127.0.0.1" + projectsPath + "/" + project.ProjectID + "/files/versions/" + brokenDoc.VersionID + "/latex"
-	bReq := httptest.NewRequestWithContext(ctx, http.MethodPost, brokenRoute, strings.NewReader(`{"preset":"en_conference","compilePdf":true}`))
-	bReq.Header.Set("Content-Type", "application/json")
-	bRec := httptest.NewRecorder()
-	handler.ServeHTTP(bRec, bReq)
-	var bResp latexExportResponse
-	if err := json.Unmarshal(bRec.Body.Bytes(), &bResp); err != nil {
-		t.Fatal(err)
-	}
-	if bResp.Compiled || bResp.LastGoodPDF == nil || bResp.LastGoodPDF.ArtifactID != resp.ArtifactID {
-		t.Fatalf("real xelatex missing image should fail and preserve lastGoodPdf: %+v", bResp)
-	}
-	hasSourceLine8 := false
-	for _, d := range bResp.Diagnostics {
-		if d.SourceLine == 8 {
-			hasSourceLine8 = true
-			break
-		}
-	}
-	if !hasSourceLine8 {
-		t.Fatalf("real xelatex missing image diagnostics missing sourceLine=8: %+v", bResp.Diagnostics)
+
+	download := httptest.NewRecorder()
+	handler.ServeHTTP(download, httptest.NewRequestWithContext(ctx, http.MethodGet,
+		"http://127.0.0.1"+projectsPath+"/"+project.ProjectID+"/files/latex-pdf?path="+enDoc.Path, nil))
+	if download.Code != http.StatusOK || download.Header().Get("X-Artifact-ID") != resp.ArtifactID ||
+		download.Header().Get("X-PDF-SHA256") != resp.PdfSHA256 || !bytes.Equal(download.Body.Bytes(), pdfData) {
+		t.Fatalf("latest PDF download changed after failed compiles: status=%d headers=%v", download.Code, download.Header())
 	}
 }
