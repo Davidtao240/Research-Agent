@@ -158,6 +158,25 @@ func workflowStepDeps(workflowKey string) map[string][]string {
 	}
 }
 
+func workflowPrerequisitesMet(run WorkflowRun, stages []workflowStage, index int) bool {
+	prerequisites := workflowStepDeps(run.WorkflowKey)[stages[index].key]
+	for _, key := range prerequisites {
+		if !slices.ContainsFunc(run.Steps[:index], func(step WorkflowStep) bool {
+			return step.Key == key && step.Status == taskSucceeded
+		}) {
+			return false
+		}
+	}
+	// Preserve ordered execution. An intentionally omitted optional step may pass
+	// once the target's hard prerequisites have been checked above.
+	for i, preceding := range run.Steps[:index] {
+		if preceding.Status != taskSucceeded && !(preceding.Status == workflowStepSkipped && stages[i].optional) {
+			return false
+		}
+	}
+	return true
+}
+
 func validateWorkflowStepOrder(workflowKey string, stepOrder []string) ([]string, error) {
 	stages := workflowStages[workflowKey]
 	if len(stepOrder) != len(stages) {

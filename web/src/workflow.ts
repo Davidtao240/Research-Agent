@@ -77,6 +77,7 @@ interface WorkflowStep extends WorkflowStepDefinition {
   artifactName?: string
   artifactSize?: number
   artifactCount?: number
+  rerunnable?: boolean
   source?: WorkflowArtifactSource
 }
 
@@ -389,6 +390,7 @@ function isStep(value: unknown): value is WorkflowStep {
     && (step.artifactId === undefined || isPathId(step.artifactId))
     && isArtifactName(step.artifactName) && isArtifactSize(step.artifactSize)
     && (step.artifactCount === undefined || (Number.isSafeInteger(step.artifactCount) && step.artifactCount >= 0))
+    && (step.rerunnable === undefined || typeof step.rerunnable === 'boolean')
     && (step.source === undefined || isArtifactSource(step.source))
     && isStepDefinition(step)
 }

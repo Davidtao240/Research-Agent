@@ -155,6 +155,150 @@ func TestWorkflowSkippedLastStepAndRangeTermination(t *testing.T) {
 	}
 }
 
+func TestWorkflowRerunAndAcceptanceAfterSkippedOptionalStep(t *testing.T) {
+	for _, action := range []string{workflowRerun, workflowAccept} {
+		t.Run(action, func(t *testing.T) {
+			ctx := context.Background()
+			store, err := Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			project, _, err := store.createProject(ctx, createProjectInput{
+				RequestID: "skip-before-plan", Title: "Experiment plan", TemplateID: "experiment",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := workflowRequest{
+				RequestID: "start", Checkpoints: new(false),
+				StepOrder: []string{"scope", "checklist", "plan"}, SkippedSteps: []string{"checklist"},
+			}
+			if action == workflowAccept {
+				request.ThroughStep = "checklist"
+			}
+			started, _, err := store.applyWorkflow(ctx, project.ProjectID, workflowStart, request, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			finish := func(step int) {
+				t.Helper()
+				task, err := store.claimQueuedTask(ctx, project.ProjectID, true)
+				if err != nil || task.workflowRunID != started.RunID || task.workflowStep != step {
+					t.Fatalf("claim step %d: task=%+v err=%v", step, task, err)
+				}
+				if err := store.finishTask(ctx, project.ProjectID, task, taskSucceeded, "", taskResult{markdown: "# Result"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			finish(0)
+			if action == workflowRerun {
+				finish(2)
+			}
+			current, err := store.latestWorkflow(ctx, project.ProjectID)
+			if err != nil || current.Steps[1].Status != workflowStepSkipped {
+				t.Fatalf("expected skipped checklist before plan: run=%+v err=%v", current, err)
+			}
+			if action == workflowRerun {
+				if !current.Steps[2].Rerunnable {
+					t.Fatal("run should expose plan as eligible for rerun")
+				}
+				retry, _, err := store.applyWorkflow(ctx, project.ProjectID, action, workflowRequest{
+					RequestID: "rerun-plan", RunID: current.RunID, ExpectedRevision: current.Revision, StepKey: "plan",
+				}, true)
+				if err != nil || retry.Steps[2].Status != taskQueued {
+					t.Fatalf("rerun plan after skipped checklist: run=%+v err=%v", retry, err)
+				}
+				finish(2)
+			} else {
+				file, err := store.saveWorkspaceDocument(ctx, project.ProjectID, "plan.md", "", "# Saved plan\n")
+				if err != nil {
+					t.Fatal(err)
+				}
+				accepted, err := store.acceptWorkflowArtifact(ctx, project.ProjectID, workflowAcceptInput{
+					RequestID: "accept-plan", RunID: current.RunID, ExpectedRevision: current.Revision,
+					StepKey: "plan", SourceVersionID: file.VersionID,
+				})
+				if err != nil || accepted.AcceptedArtifactID == "" || accepted.Steps[2].ArtifactID != accepted.AcceptedArtifactID {
+					t.Fatalf("accept plan after skipped checklist: result=%+v err=%v", accepted, err)
+				}
+			}
+		})
+	}
+}
+
+func TestCreateWorkflowReplayAfterMaterialAndModelChange(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	// Seed a project-scoped material in the creation transaction so launch can pin it.
+	if _, err := store.db.Exec(`CREATE TRIGGER seed_create_material AFTER INSERT ON projects
+		WHEN NEW.request_id = 'create-with-material' BEGIN
+			INSERT INTO materials (material_id, project_id, name, sha256, size, kind, created_at)
+			VALUES ('original-material', NEW.project_id, 'note.md', 'original-hash', 12, 'text', NEW.created_at);
+		END`); err != nil {
+		t.Fatal(err)
+	}
+	input := createProjectInput{RequestID: "create-with-material", Title: "Registration", TemplateID: "software_registration",
+		StartMode: projectStartWorkflow, WorkflowOptions: &workflowRequest{
+			ModelID: alternateWorkflowModelID, Software: &softwareOptions{MaterialIDs: []string{"original-material"}},
+		}}
+	originalModel, _ := startFixtureModelServer(t, func(int, []byte) (int, string) {
+		return http.StatusOK, "# Original model"
+	})
+	models := workflowModels{options: []modelOption{{ID: alternateWorkflowModelID, modelSnapshot: snapshotModel(originalModel, "original-model", "")}}}
+	project, run, created, err := store.createProjectWithWorkflow(ctx, input, true, models)
+	if err != nil || !created || run == nil || run.Model != "original-model" {
+		t.Fatalf("create: project=%+v run=%+v created=%v err=%v", project, run, created, err)
+	}
+	if err := store.deleteMaterial(ctx, project.ProjectID, "original-material"); err != nil {
+		t.Fatal(err)
+	}
+
+	replayed, replayRun, created, err := store.createProjectWithWorkflow(ctx, input, false, workflowModels{})
+	if err != nil || created || replayed.ProjectID != project.ProjectID || replayRun == nil || replayRun.RunID != run.RunID ||
+		replayRun.Model != "original-model" || !slices.Equal(replayRun.Software.MaterialIDs, []string{"original-material"}) {
+		t.Fatalf("replay after removing material and model: project=%+v run=%+v created=%v err=%v", replayed, replayRun, created, err)
+	}
+
+	replacement, _ := startFixtureModelServer(t, func(int, []byte) (int, string) {
+		return http.StatusOK, "# Replacement model"
+	})
+	post := func(input createProjectInput) *httptest.ResponseRecorder {
+		t.Helper()
+		payload, err := json.Marshal(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := httptest.NewRequest(http.MethodPost, "http://127.0.0.1"+projectsPath, strings.NewReader(string(payload)))
+		request.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		NewHandler(store, nil, HandlerConfig{Model: replacement}).ServeHTTP(response, request)
+		return response
+	}
+	if response := post(input); response.Code != http.StatusOK {
+		t.Fatalf("replay with replacement connection: got %d: %s", response.Code, response.Body)
+	}
+	store.tasks.wg.Wait()
+	current, err := store.latestWorkflow(ctx, project.ProjectID)
+	if err != nil || current.Status != taskQueued || current.Revision != run.Revision {
+		t.Fatalf("replay modified the queued run: run=%+v err=%v", current, err)
+	}
+
+	input.WorkflowOptions.Software = &softwareOptions{MaterialIDs: []string{"different-missing-material"}}
+	if response := post(input); response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "REQUEST_ID_CONFLICT") {
+		t.Fatalf("changed material in replay: got %d: %s", response.Code, response.Body)
+	}
+	var count int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM workflow_runs WHERE project_id = ?`, project.ProjectID).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("replay created additional runs: count=%d err=%v", count, err)
+	}
+}
+
 func TestCreateProjectStartWorkflowDurabilityAndIdempotency(t *testing.T) {
 	model, _ := startFixtureModelServer(t, func(call int, body []byte) (int, string) {
 		return http.StatusOK, "# 阶段产物\n\n## 摘要\n\n测试摘要。\n\n## 结论\n\n测试结论。\n"
@@ -254,6 +398,24 @@ func TestCreateProjectStartWorkflowDurabilityAndIdempotency(t *testing.T) {
 		}
 	}
 
+	// A pre-upgrade receipt has only a fingerprint of the normalized launch settings.
+	var original createProjectInput
+	if err := json.Unmarshal([]byte(createPayload), &original); err != nil {
+		t.Fatal(err)
+	}
+	legacyFingerprint, err := legacyProjectCreateLaunchFingerprint(original.StartMode, completed.WorkflowKey,
+		projectCreateWorkflowRequest(original, workflowModels{}), completed.optionsJSON, completed.TargetPaperCount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`UPDATE project_events
+		SET payload_json = json_set(json_remove(payload_json, '$.requestFingerprint'), '$.launchFingerprint', ?)
+		WHERE project_id = ? AND kind = ?`, legacyFingerprint, created.ProjectID, projectEventProjectLaunch); err != nil {
+		t.Fatal(err)
+	}
+	postCreate(NewHandler(store, nil, HandlerConfig{}), createPayload, http.StatusOK)
+	postCreate(handler, conflictPayloads[2], http.StatusConflict)
+
 	// 4. Creating with save_only then replaying with start_workflow or collaborate must return 409.
 	postCreate(handler, `{"requestId":"save-only-1","title":"仅保存项目","templateId":"experiment","startMode":"save_only"}`, http.StatusCreated)
 	for _, mode := range []string{"start_workflow", "collaborate"} {
@@ -263,6 +425,14 @@ func TestCreateProjectStartWorkflowDurabilityAndIdempotency(t *testing.T) {
 			t.Fatalf("save_only -> %s conflict: got %s", mode, conflictRes.Body)
 		}
 	}
+
+	// Literature review needs verified references in a saved project before launch.
+	const reviewPayload = `{"requestId":"review-prerequisite","title":"Review project","templateId":"literature_review","startMode":"start_workflow"}`
+	response := postCreate(handler, reviewPayload, http.StatusUnprocessableEntity)
+	if !strings.Contains(response.Body.String(), "SOURCE_REQUIRED") {
+		t.Fatalf("expected SOURCE_REQUIRED for literature review: %s", response.Body)
+	}
+	postCreate(handler, strings.Replace(reviewPayload, "start_workflow", "save_only", 1), http.StatusCreated)
 
 	// 5. Missing model rolls back the project atomically (no orphan project).
 	noModelHandler := NewHandler(store, nil, HandlerConfig{})

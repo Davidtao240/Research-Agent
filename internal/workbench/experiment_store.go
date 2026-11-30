@@ -142,6 +142,7 @@ type WorkflowStep struct {
 	ArtifactName    string                  `json:"artifactName,omitempty"`
 	ArtifactSize    *int64                  `json:"artifactSize,omitempty"`
 	ArtifactCount   int                     `json:"artifactCount,omitempty"`
+	Rerunnable      bool                    `json:"rerunnable,omitempty"`
 	Source          *workflowArtifactSource `json:"source,omitempty"`
 	Model           string                  `json:"model,omitempty"`
 	ReasoningEffort string                  `json:"reasoningEffort,omitempty"`
@@ -333,6 +334,9 @@ func readWorkflow(ctx context.Context, tx *sql.Tx, projectID, runID string) (Wor
 			run.Steps[i].Status, run.Steps[i].Message = workflowStepSkipped, "启动时已设为跳过"
 		}
 	}
+	for i := range run.Steps {
+		run.Steps[i].Rerunnable = workflowRerunEligibility(run, stages, i) == nil
+	}
 	run.AcceptStepKey = acceptableWorkflowStep(run, stages)
 	run.SkipStepKey = skippableWorkflowStep(run, stages)
 	return run, rows.Err()
@@ -447,21 +451,12 @@ func applyWorkflowInTx(ctx context.Context, tx *sql.Tx, projectID, action string
 			return WorkflowRun{}, false, errWorkflowState
 		}
 	case workflowRerun:
-		switch current.Status {
-		case taskQueued, taskRunning, workflowPausing, taskCancelling, taskCancelled:
-			return WorkflowRun{}, false, errWorkflowState
-		}
-		step, err := rerunnableStep(current.Steps, req.StepKey)
+		step, err := rerunnableStep(current, stages, req.StepKey)
 		if err != nil {
 			return WorkflowRun{}, false, err
 		}
-		if key == topicWorkflow {
-			if step == topicContractStep && current.selectedTopic == 0 {
-				return WorkflowRun{}, false, errWorkflowState
-			}
-			if step <= topicShortlistStep {
-				current.selectedTopic = 0
-			}
+		if key == topicWorkflow && step <= topicShortlistStep {
+			current.selectedTopic = 0
 		}
 		current.step, current.rangeStart, current.rangeEnd = step, step, step
 		current.rangeSourceTurnID = ""
@@ -651,22 +646,30 @@ func applyWorkflowInTx(ctx context.Context, tx *sql.Tx, projectID, action string
 	return run, true, nil
 }
 
-func rerunnableStep(steps []WorkflowStep, key string) (int, error) {
-	for i, step := range steps {
-		if step.Key != key {
-			continue
+func workflowRerunEligibility(run WorkflowRun, stages []workflowStage, index int) error {
+	switch run.Status {
+	case taskQueued, taskRunning, workflowPausing, taskCancelling, taskCancelled, workflowImported:
+		return errWorkflowState
+	}
+	switch run.Steps[index].Status {
+	case taskSucceeded, workflowStepStale, workflowStepSkipped:
+	default:
+		return errWorkflowState
+	}
+	if !workflowPrerequisitesMet(run, stages, index) {
+		return errWorkflowDependency
+	}
+	if run.WorkflowKey == topicWorkflow && index == topicContractStep && run.selectedTopic == 0 {
+		return errWorkflowState
+	}
+	return nil
+}
+
+func rerunnableStep(run WorkflowRun, stages []workflowStage, key string) (int, error) {
+	for i, step := range run.Steps {
+		if step.Key == key {
+			return i, workflowRerunEligibility(run, stages, i)
 		}
-		switch step.Status {
-		case taskSucceeded, workflowStepStale, workflowStepSkipped:
-		default:
-			return 0, errWorkflowState
-		}
-		for _, preceding := range steps[:i] {
-			if preceding.Status != taskSucceeded {
-				return 0, errWorkflowDependency
-			}
-		}
-		return i, nil
 	}
 	return 0, errWorkflowStep
 }

@@ -50,14 +50,6 @@ type Attempt =
 type CancelTarget = Omit<WorkflowRunActionInput, 'requestId'>
 type RerunTarget = Omit<RerunWorkflowInput, 'requestId'>
 
-function canRerunStep(run: WorkflowRun, index: number) {
-  const step = run.steps[index]
-  if (!step || isWorkflowActive(run) || run.status === 'CANCELLED' || run.status === 'IMPORTED') return false
-  if (step.key === 'contract' && (run.status === 'WAITING_TOPIC_CHOICE' || !run.topicChoice?.selectedNumber)) return false
-  return (step.status === 'SUCCEEDED' || step.status === 'STALE' || step.status === 'SKIPPED')
-    && run.steps.slice(0, index).every((preceding) => preceding.status === 'SUCCEEDED')
-}
-
 function hasNewerRevision(current: WorkflowRun | null | undefined, incoming: WorkflowRun | null) {
   return !!current && !!incoming && current.runId === incoming.runId && current.revision > incoming.revision
 }
@@ -109,9 +101,9 @@ function WorkflowSteps({ projectId, run, rerun, softwarePdfConfigured, patentWor
     && (run.workflowKey === 'software-registration-v1' || run.workflowKey === softwareRegistrationV2)
   return (
     <ol className="workflow-steps" aria-label="工作流步骤">
-      {run.steps.map((step, index) => {
+      {run.steps.map((step) => {
         const selected = rerun?.selected === step.key
-        const eligible = !!rerun && canRerunStep(run, index)
+        const eligible = !!rerun && step.rerunnable === true
         const skipped = step.status === 'SKIPPED'
         const runLabel = skipped ? '运行此步骤' : '重跑此步骤'
         const canDownload = step.status === 'SUCCEEDED' && (!!rerun || !!step.artifactId)
@@ -346,7 +338,9 @@ export function WorkflowPanel({ projectId, templateId, onManuscriptSaved, refres
   })()
   const isCustomOrder = canStart && orderedStartSteps.some((step, idx) => step.key !== defaultStartSteps[idx]?.key)
   const steps = (canStart ? orderedStartSteps : run?.steps) ?? []
-  const rangeStartIndex = rangeCompleted ? run.steps.findIndex((step) => step.status !== 'SUCCEEDED') : canStart ? 0 : -1
+  const rangeStartIndex = rangeCompleted
+    ? run.steps.findIndex((step) => step.status !== 'SUCCEEDED' && step.status !== 'SKIPPED')
+    : canStart ? 0 : -1
   const rangeSteps = rangeStartIndex >= 0 ? steps.slice(rangeStartIndex) : []
   const firstStep = rangeSteps[0]
   const lastStep = rangeSteps.at(-1)
@@ -517,8 +511,7 @@ export function WorkflowPanel({ projectId, templateId, onManuscriptSaved, refres
         || !run.topicChoice?.candidates.some(({ number }) => number === stepTarget.candidateNumber)) return
     } else if (kind === 'rerun') {
       if (rerunDisabled || !selectedRerun || !run) return
-      const index = run.steps.findIndex((step) => step.key === selectedRerun.stepKey)
-      if (!canRerunStep(run, index)) return
+      if (!run.steps.some((step) => step.key === selectedRerun.stepKey && step.rerunnable === true)) return
     } else if (actionDisabled || (kind === 'start' ? !canStart || invalidStart : !canContinue)) return
     const outline = paperOutline
     if (kind === 'start' && isPaper && new TextEncoder().encode(outline).length > 16_384) {

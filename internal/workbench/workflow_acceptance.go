@@ -51,13 +51,8 @@ func acceptableWorkflowStep(run WorkflowRun, stages []workflowStage) string {
 		return ""
 	}
 	stage := stages[run.step]
-	if !stage.acceptMarkdown {
+	if !stage.acceptMarkdown || !workflowPrerequisitesMet(run, stages, run.step) {
 		return ""
-	}
-	for _, preceding := range run.Steps[:run.step] {
-		if preceding.Status != taskSucceeded {
-			return ""
-		}
 	}
 	return stage.key
 }

@@ -31,11 +31,13 @@ export function CreateProjectForm({ templateItems, onCreated }: {
   const selectedTemplate = templateItems.find((item) => item.id === preferredTemplate) ?? templateItems[0]
   const template = selectedTemplate?.id
   const isWorkflowTemplate = selectedTemplate?.kind === 'workflow'
+  const requiresVerifiedSources = template === 'literature_review'
   const contests = selectedTemplate?.id === 'math_modeling' ? (selectedTemplate.defaults.contests ?? []) : []
   const contest = contests.find((item) => item.id === preferredContestId)
     ?? contests.find((item) => item.id === selectedTemplate?.defaults.contestId)
     ?? contests[0]
-  const effectiveStartMode: ProjectStartMode = isWorkflowTemplate ? startMode : 'save_only'
+  const effectiveStartMode: ProjectStartMode = !isWorkflowTemplate || (requiresVerifiedSources && startMode === 'start_workflow')
+    ? 'save_only' : startMode
   const titleLabel = template === 'software_registration' ? t(locale, 'create.softwareName')
     : template === 'patent_disclosure' ? t(locale, 'create.patentName') : t(locale, 'create.projectName')
   const [pending, setPending] = useState(false)
@@ -148,17 +150,20 @@ export function CreateProjectForm({ templateItems, onCreated }: {
       {isWorkflowTemplate && (
         <div className="field">
           <label htmlFor="project-start-mode">{t(locale, 'create.startModeLabel')}</label>
-          <select id="project-start-mode" name="startMode" value={startMode} disabled={pending}
-            aria-describedby="project-start-mode-help"
+          <select id="project-start-mode" name="startMode" value={effectiveStartMode} disabled={pending}
+            aria-describedby={requiresVerifiedSources ? 'project-start-mode-help project-start-source-help' : 'project-start-mode-help'}
             onChange={(event) => {
               const value = event.currentTarget.value
               if (value === 'save_only' || value === 'start_workflow' || value === 'collaborate') setStartMode(value)
             }}>
-            {Object.entries(projectStartModeLabels).map(([value, label]) => (
-              <option key={value} value={value}>{label}</option>
-            ))}
+            {Object.entries(projectStartModeLabels)
+              .filter(([value]) => !requiresVerifiedSources || value !== 'start_workflow')
+              .map(([value, label]) => <option key={value} value={value}>{label}</option>)}
           </select>
-          <p className="workflow-note" id="project-start-mode-help">{projectStartModeHelp[startMode]}</p>
+          <p className="workflow-note" id="project-start-mode-help">{projectStartModeHelp[effectiveStartMode]}</p>
+          {requiresVerifiedSources && <p className="workflow-note" id="project-start-source-help">
+            请先保存项目，再到项目文献库核验并保存至少一篇文献，然后启动综述工作流。
+          </p>}
         </div>
       )}
       {submitError && <p className="form-error" role="alert">{submitError}</p>}

@@ -61,10 +61,11 @@ type createProjectInput struct {
 }
 
 type projectCreateLaunchReceipt struct {
-	RequestID         string `json:"requestId"`
-	StartMode         string `json:"startMode"`
-	WorkflowRunID     string `json:"workflowRunId,omitempty"`
-	LaunchFingerprint string `json:"launchFingerprint"`
+	RequestID          string `json:"requestId"`
+	StartMode          string `json:"startMode"`
+	WorkflowRunID      string `json:"workflowRunId,omitempty"`
+	RequestFingerprint string `json:"requestFingerprint,omitempty"`
+	LaunchFingerprint  string `json:"launchFingerprint,omitempty"` // Legacy, based on resolved settings.
 }
 
 type projectCursor struct {
@@ -552,7 +553,26 @@ func projectCreateWorkflowRequest(input createProjectInput, models workflowModel
 	return req
 }
 
-func projectCreateLaunchFingerprint(startMode, workflowKey string, req workflowRequest, optionsJSON string, target int) (string, error) {
+// Only request fields participate. Material lookups, model selection and template
+// defaults belong to the launch itself and can change before a retry arrives.
+func projectCreateRequestFingerprint(req workflowRequest) (string, error) {
+	// Empty collections and omitted collections are equivalent for launch.
+	if len(req.SkippedSteps) == 0 {
+		req.SkippedSteps = nil
+	}
+	if len(req.StepOrder) == 0 {
+		req.StepOrder = nil
+	}
+	if len(req.EvidenceTaskIDs) == 0 {
+		req.EvidenceTaskIDs = nil
+	}
+	if len(req.StepModelIDs) == 0 {
+		req.StepModelIDs = nil
+	}
+	return projectCreateFingerprint(req)
+}
+
+func legacyProjectCreateLaunchFingerprint(startMode, workflowKey string, req workflowRequest, optionsJSON string, target int) (string, error) {
 	payload := struct {
 		StartMode        string            `json:"startMode"`
 		Checkpoints      bool              `json:"checkpoints,omitempty"`
@@ -578,12 +598,45 @@ func projectCreateLaunchFingerprint(startMode, workflowKey string, req workflowR
 			payload.StepModelIDs = req.StepModelIDs
 		}
 	}
+	return projectCreateFingerprint(payload)
+}
+
+func projectCreateFingerprint(payload any) (string, error) {
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return "", err
 	}
 	sum := sha256.Sum256(encoded)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+func (receipt projectCreateLaunchReceipt) matchWorkflowRequest(ctx context.Context, tx *sql.Tx, project Project, input createProjectInput) error {
+	req := projectCreateWorkflowRequest(input, workflowModels{})
+	if receipt.RequestFingerprint != "" {
+		fingerprint, err := projectCreateRequestFingerprint(req)
+		if err != nil {
+			return err
+		}
+		if fingerprint != receipt.RequestFingerprint {
+			return errRequestConflict
+		}
+		return nil
+	}
+
+	// Old receipts stored a fingerprint of the resolved launch options only.
+	key := projectWorkflowKey(input.TemplateID)
+	options, target, err := workflowStartSettings(ctx, tx, project.ProjectID, key, workflowStart, req)
+	if err != nil {
+		return err
+	}
+	fingerprint, err := legacyProjectCreateLaunchFingerprint(receipt.StartMode, key, req, options, target)
+	if err != nil {
+		return err
+	}
+	if fingerprint != receipt.LaunchFingerprint {
+		return errRequestConflict
+	}
+	return nil
 }
 
 func (s *Store) createProject(ctx context.Context, input createProjectInput) (Project, bool, error) {
@@ -622,20 +675,20 @@ func (s *Store) createProjectWithWorkflow(ctx context.Context, input createProje
 		var launchedRun *WorkflowRun
 		if startMode == projectStartWorkflow {
 			wfReq := projectCreateWorkflowRequest(input, models)
-			run, _, err := applyWorkflowInTx(ctx, tx, project.ProjectID, workflowStart, wfReq, modelReady)
+			fingerprint, err := projectCreateRequestFingerprint(wfReq)
 			if err != nil {
 				return Project{}, nil, false, err
 			}
-			fingerprint, err := projectCreateLaunchFingerprint(startMode, run.WorkflowKey, wfReq, run.optionsJSON, run.TargetPaperCount)
+			run, _, err := applyWorkflowInTx(ctx, tx, project.ProjectID, workflowStart, wfReq, modelReady)
 			if err != nil {
 				return Project{}, nil, false, err
 			}
 			if err := appendProjectEvent(ctx, tx, project.ProjectID, projectEventProjectLaunch, input.RequestID,
 				"已创建项目并启动工作流", map[string]any{
-					"requestId":         input.RequestID,
-					"startMode":         startMode,
-					"workflowRunId":     run.RunID,
-					"launchFingerprint": fingerprint,
+					"requestId":          input.RequestID,
+					"startMode":          startMode,
+					"workflowRunId":      run.RunID,
+					"requestFingerprint": fingerprint,
 				}); err != nil {
 				return Project{}, nil, false, err
 			}
@@ -685,18 +738,8 @@ func (s *Store) createProjectWithWorkflow(ctx context.Context, input createProje
 			return Project{}, nil, false, errRequestConflict
 		}
 		if startMode == projectStartWorkflow {
-			key := projectWorkflowKey(input.TemplateID)
-			wfReq := projectCreateWorkflowRequest(input, models)
-			options, target, err := workflowStartSettings(ctx, tx, project.ProjectID, key, workflowStart, wfReq)
-			if err != nil {
+			if err := receipt.matchWorkflowRequest(ctx, tx, project, input); err != nil {
 				return Project{}, nil, false, err
-			}
-			fingerprint, err := projectCreateLaunchFingerprint(startMode, key, wfReq, options, target)
-			if err != nil {
-				return Project{}, nil, false, err
-			}
-			if fingerprint != receipt.LaunchFingerprint {
-				return Project{}, nil, false, errRequestConflict
 			}
 			run, err := readWorkflow(ctx, tx, project.ProjectID, receipt.WorkflowRunID)
 			if err != nil {
