@@ -4,13 +4,13 @@ import {
   multipleRegressionPredictorLimit, semPathLimit,
 } from './surveys'
 import type {
-  SurveyCFA, SurveyCFAConstructOptions, SurveyCFAOptions,
+  SurveyCFA, SurveyCFAConstructOptions, SurveyCFAEstimator, SurveyCFAOptions,
   SurveyConjoint, SurveyConjointOptions,
   SurveyFactorAnalysis, SurveyFactorAnalysisOptions,
   SurveyKano, SurveyKanoOptions,
   SurveyMultipleRegression, SurveyMultipleRegressionOptions,
   SurveyOptions, SurveyPSM, SurveyPSMOptions, SurveyReport,
-  SurveySEM, SurveySEMOptions, SurveySEMPathOptions, SurveySummary,
+  SurveySEM, SurveySEMEstimator, SurveySEMOptions, SurveySEMPathOptions, SurveySummary,
 } from './surveys'
 
 export type AdvancedStatMethod =
@@ -41,10 +41,39 @@ const unavailableLabels: Record<string, string> = {
   COLLINEAR_PREDICTORS: '所选自变量存在完全多重共线性或常量列，无法拟合。',
   CONSTANT_COLUMN: '所选字段中存在无变异的常量列，无法计算相关矩阵。',
   SINGULAR_MATRIX: '相关矩阵不可逆（存在完全共线性或奇异），无法计算 KMO 与 Bartlett 检验。',
+  SINGULAR_COVARIANCE_MATRIX: '观测变量协方差矩阵奇异或非正定（存在完全共线性），无法执行极大似然估计。',
+  MODEL_NOT_IDENTIFIED: '模型不可识别（自由度不足 df < 0、存在单指标潜变量或局部弱识别），请补充观测题项或调整路径结构。',
+  NON_CONVERGENT: '极大似然优化未收敛，请检查样本量、量表共线性或模型设定。',
   INVALID_LEVEL_COUNT: '每个分类属性须包含 2 至 8 个水平，且水平名称不超过 128 个 UTF-8 字节。',
   COLLINEAR_DESIGN: '属性水平组合存在完全共线性，无法估计各水平效用。',
   CONSTANT_CONSTRUCT: '潜变量得分为常量，无法计算区分效度相关矩阵。',
   OUT_OF_RANGE: '计算结果超出可表示的数值范围。',
+}
+
+function cfaMethodSummary(result: SurveyCFA): { label: string; version: string; legacy: boolean } {
+  const version = result.methodVersion ?? result.estimator
+  if (!version) {
+    return {
+      label: '主成分筛查（PCA 代理载荷 · 历史旧报告）',
+      version: 'legacy_pca_screening',
+      legacy: true,
+    }
+  }
+  const label = result.methodLabel ?? (version === 'ml_latent_v1' ? '潜在变量极大似然估计（ML CFA）' : '主成分筛查（PCA 代理载荷）')
+  return { label, version, legacy: false }
+}
+
+function semMethodSummary(result: SurveySEM): { label: string; version: string; legacy: boolean } {
+  const version = result.methodVersion ?? result.estimator
+  if (!version) {
+    return {
+      label: '合成分数路径分析（PCA+OLS · 历史旧报告）',
+      version: 'legacy_composite_path',
+      legacy: true,
+    }
+  }
+  const label = result.methodLabel ?? (version === 'ml_latent_v1' ? '潜在变量极大似然估计（ML SEM）' : '合成分数路径分析（PCA+OLS）')
+  return { label, version, legacy: false }
 }
 
 function unavailableText(reason?: string) {
@@ -435,6 +464,7 @@ function CFAView({ columns, result, busy, onCalculate }: {
   onCalculate: (opts: SurveyCFAOptions) => void
 }) {
   const id = useId()
+  const [estimator, setEstimator] = useState<SurveyCFAEstimator>(() => result?.estimator ?? 'ml_latent_v1')
   const [constructs, setConstructs] = useState<SurveyCFAConstructOptions[]>(() =>
     result?.constructs?.length ? result.constructs : [
       { name: '潜变量 1', columns: [] },
@@ -450,13 +480,38 @@ function CFAView({ columns, result, busy, onCalculate }: {
   const canRun = !busy && constructs.length >= 2 && constructs.length <= cfaConstructLimit
     && names.every((n) => n.length > 0) && uniqueNames.size === constructs.length
     && constructs.every((c) => c.columns.length >= 2 && c.columns.length <= cfaItemLimit)
+  const methodInfo = result ? cfaMethodSummary(result) : null
 
   return <div className="survey-section" data-survey-adv-panel="cfa">
-    {result && <div className="survey-section" role="status" data-survey-adv-result="cfa">
-      <p className="survey-note">
-        纳入 {result.included} 份，缺失 {result.missing} 份，非数值 {result.nonNumeric} 份。
+    {result && methodInfo && <div className="survey-section" role="status" data-survey-adv-result="cfa">
+      <p className="survey-note" data-survey-cfa-method>
+        <strong>估计方法：{methodInfo.label}</strong>（版本 <code>{methodInfo.version}</code>）
+        {result.converged !== undefined && <>
+          {' · '}收敛状态：{result.converged ? '已收敛' : '未完全收敛'}
+          {result.iterations ? `（迭代 ${result.iterations} 次）` : ''}
+        </>}
       </p>
+      {methodInfo.legacy && <p className="survey-note">
+        历史报告说明：该报告保存时未标注统计方法版本，结果基于旧版主成分筛查（PCA 第一主成分代理载荷）生成，非潜变量极大似然估计。
+      </p>}
+      <p className="survey-note">
+        缺失处理（列表删除完整样本）：纳入 {result.included} 份，缺失 {result.missing} 份，非数值 {result.nonNumeric} 份。
+      </p>
+      {result.warnings && result.warnings.length > 0 && result.warnings.map((w, idx) => (
+        <p className="form-error" role="alert" key={idx}>诊断提示：{w}</p>
+      ))}
       {result.result ? <>
+        {result.result.fitIndices && <dl className="survey-counts" aria-label="ML CFA 协方差拟合优度指标" data-survey-cfa-fit>
+          <div><dt>χ² / df</dt><dd>
+            {result.result.fitIndices.df > 0
+              ? `${fmtNum(result.result.fitIndices.chiSquare / result.result.fitIndices.df)}（χ²=${fmtNum(result.result.fitIndices.chiSquare)}，df=${result.result.fitIndices.df}${result.result.fitIndices.pValue !== undefined ? `，p=${fmtNum(result.result.fitIndices.pValue)}` : ''}）`
+              : `饱和模型（df=0，χ²=${fmtNum(result.result.fitIndices.chiSquare)}）`}
+          </dd></div>
+          <div><dt>CFI</dt><dd>{fmtNum(result.result.fitIndices.cfi)}</dd></div>
+          <div><dt>TLI</dt><dd>{fmtNum(result.result.fitIndices.tli)}</dd></div>
+          <div><dt>RMSEA</dt><dd>{fmtNum(result.result.fitIndices.rmsea)}</dd></div>
+          <div><dt>SRMR</dt><dd>{fmtNum(result.result.fitIndices.srmr)}</dd></div>
+        </dl>}
         <p className="survey-note">
           Fornell-Larcker 区分效度总体结论：
           <strong>{result.result.discriminantValid ? '通过（各潜变量 √AVE 均大于其与其他潜变量相关系数绝对值）' : '未全部通过（存在 √AVE 不大于潜变量间相关系数的情况）'}</strong>
@@ -464,7 +519,7 @@ function CFAView({ columns, result, busy, onCalculate }: {
         <div className="survey-cross-tab-table" role="region" aria-label="CFA 收敛与区分效度汇总" tabIndex={0}>
           <table>
             <thead><tr>
-              <th scope="col">潜变量</th><th scope="col">CR</th><th scope="col">AVE</th><th scope="col">√AVE</th><th scope="col">最大因子间 |r|</th><th scope="col">收敛效度</th><th scope="col">区分效度</th><th scope="col">观测项标准化载荷</th>
+              <th scope="col">潜变量</th><th scope="col">CR</th><th scope="col">AVE</th><th scope="col">√AVE</th><th scope="col">最大因子间 |r|</th><th scope="col">收敛效度</th><th scope="col">区分效度</th><th scope="col">观测项载荷</th>
             </tr></thead>
             <tbody>{result.result.constructs.map((c) => <tr key={c.name}>
               <th scope="row" dir="auto">{c.name}</th>
@@ -474,7 +529,9 @@ function CFAView({ columns, result, busy, onCalculate }: {
               <td>{fmtNum(c.maxInterConstructAbsCorr)}</td>
               <td>{c.convergentValid ? '达标' : '偏低'}</td>
               <td>{c.discriminantValid ? '通过' : '未通过'}</td>
-              <td dir="auto">{c.items.map((it) => `${it.column}: ${fmtNum(it.loading)}`).join('；')}</td>
+              <td dir="auto">{c.items.map((it) => it.unstandardizedLoading !== undefined
+                ? `${it.column}: ${fmtNum(it.loading)}（非标 ${fmtNum(it.unstandardizedLoading)}）`
+                : `${it.column}: ${fmtNum(it.loading)}`).join('；')}</td>
             </tr>)}</tbody>
           </table>
         </div>
@@ -495,6 +552,14 @@ function CFAView({ columns, result, busy, onCalculate }: {
       </> : <p className="survey-note">{unavailableText(result.unavailableReason)}</p>}
     </div>}
     {columns.length >= 4 ? <>
+      <div className="field">
+        <label htmlFor={`${id}-cfa-estimator`}>估计方法</label>
+        <select id={`${id}-cfa-estimator`} data-survey-cfa-estimator value={estimator} disabled={busy}
+          onChange={(e) => setEstimator(e.currentTarget.value as SurveyCFAEstimator)}>
+          <option value="ml_latent_v1">潜在变量极大似然估计（ML CFA · ml_latent_v1）</option>
+          <option value="pca_screening_v1">主成分筛查（PCA 代理载荷 · pca_screening_v1）</option>
+        </select>
+      </div>
       {constructs.map((construct, index) => <div className="survey-adv-construct" key={index}>
         <div className="survey-heading">
           <div className="field">
@@ -533,8 +598,8 @@ function CFAView({ columns, result, busy, onCalculate }: {
           添加潜变量
         </button>}
         <button type="button" className="button outline" data-survey-cfa-submit disabled={!canRun}
-          onClick={() => onCalculate({ constructs: constructs.map((c) => ({ name: c.name.trim(), columns: c.columns })) })}>
-          计算基础 CFA
+          onClick={() => onCalculate({ estimator, constructs: constructs.map((c) => ({ name: c.name.trim(), columns: c.columns })) })}>
+          计算 CFA 效度
         </button>
       </div>
     </> : <p className="survey-note">至少需要 4 个可统计字段（2 个潜变量，各 2 个观测题项）。</p>}
@@ -575,6 +640,7 @@ function SEMView({ columns, result, busy, onCalculate }: {
   onCalculate: (opts: SurveySEMOptions) => void
 }) {
   const id = useId()
+  const [estimator, setEstimator] = useState<SurveySEMEstimator>(() => result?.estimator ?? 'ml_latent_v1')
   const [constructs, setConstructs] = useState<SurveyCFAConstructOptions[]>(() =>
     result?.constructs?.length ? result.constructs : [
       { name: '潜变量 1', columns: [] },
@@ -608,15 +674,34 @@ function SEMView({ columns, result, busy, onCalculate }: {
     && names.every((n) => n.length > 0) && uniqueNames.size === constructs.length
     && constructs.every((c) => c.columns.length >= 2 && c.columns.length <= cfaItemLimit)
     && pathsValid && !cyclic
+  const methodInfo = result ? semMethodSummary(result) : null
+  const hasUnstdBeta = !!result?.result?.paths.some((p) => p.unstandardizedBeta !== undefined)
 
   return <div className="survey-section" data-survey-adv-panel="sem">
-    {result && <div className="survey-section" role="status" data-survey-adv-result="sem">
-      <p className="survey-note">
-        纳入 {result.included} 份，缺失 {result.missing} 份，非数值 {result.nonNumeric} 份。
+    {result && methodInfo && <div className="survey-section" role="status" data-survey-adv-result="sem">
+      <p className="survey-note" data-survey-sem-method>
+        <strong>估计方法：{methodInfo.label}</strong>（版本 <code>{methodInfo.version}</code>）
+        {result.converged !== undefined && <>
+          {' · '}收敛状态：{result.converged ? '已收敛' : '未完全收敛'}
+          {result.iterations ? `（迭代 ${result.iterations} 次）` : ''}
+        </>}
       </p>
+      {methodInfo.legacy && <p className="survey-note">
+        历史报告说明：该报告保存时未标注统计方法版本，结果基于旧版合成分数路径分析（PCA 得分 + OLS 回归）生成，非潜变量极大似然估计。
+      </p>}
+      <p className="survey-note">
+        缺失处理（列表删除完整样本）：纳入 {result.included} 份，缺失 {result.missing} 份，非数值 {result.nonNumeric} 份。
+      </p>
+      {result.warnings && result.warnings.length > 0 && result.warnings.map((w, idx) => (
+        <p className="form-error" role="alert" key={idx}>诊断提示：{w}</p>
+      ))}
       {result.result ? <>
         {result.result.fitIndices && <dl className="survey-counts" aria-label="SEM 协方差拟合优度指标" data-survey-sem-fit>
-          <div><dt>χ² / df</dt><dd>{fmtNum(result.result.fitIndices.chiSquare / result.result.fitIndices.df)}（χ²={fmtNum(result.result.fitIndices.chiSquare)}，df={result.result.fitIndices.df}）</dd></div>
+          <div><dt>χ² / df</dt><dd>
+            {result.result.fitIndices.df > 0
+              ? `${fmtNum(result.result.fitIndices.chiSquare / result.result.fitIndices.df)}（χ²=${fmtNum(result.result.fitIndices.chiSquare)}，df=${result.result.fitIndices.df}${result.result.fitIndices.pValue !== undefined ? `，p=${fmtNum(result.result.fitIndices.pValue)}` : ''}）`
+              : `饱和模型（df=0，χ²=${fmtNum(result.result.fitIndices.chiSquare)}）`}
+          </dd></div>
           <div><dt>CFI</dt><dd>{fmtNum(result.result.fitIndices.cfi)}</dd></div>
           <div><dt>TLI</dt><dd>{fmtNum(result.result.fitIndices.tli)}</dd></div>
           <div><dt>RMSEA</dt><dd>{fmtNum(result.result.fitIndices.rmsea)}</dd></div>
@@ -625,11 +710,16 @@ function SEMView({ columns, result, busy, onCalculate }: {
         <div className="survey-cross-tab-table" role="region" aria-label="SEM 结构路径系数表" tabIndex={0}>
           <table>
             <thead><tr>
-              <th scope="col">路径（From → To）</th><th scope="col">标准化系数 β</th><th scope="col">标准误</th><th scope="col">t 值</th>
+              <th scope="col">路径（From → To）</th>
+              <th scope="col">标准化系数 β</th>
+              {hasUnstdBeta && <th scope="col">非标准化系数</th>}
+              <th scope="col">标准误</th>
+              <th scope="col">t / z 值</th>
             </tr></thead>
             <tbody>{result.result.paths.map((p) => <tr key={`${p.from}->${p.to}`}>
               <th scope="row" dir="auto">{p.from} → {p.to}</th>
               <td>{fmtNum(p.beta)}</td>
+              {hasUnstdBeta && <td>{p.unstandardizedBeta === undefined ? '—' : fmtNum(p.unstandardizedBeta)}</td>}
               <td>{fmtNum(p.stdError)}</td>
               <td>{p.tStat === undefined ? '—' : fmtNum(p.tStat)}</td>
             </tr>)}</tbody>
@@ -652,7 +742,7 @@ function SEMView({ columns, result, busy, onCalculate }: {
         <div className="survey-cross-tab-table" role="region" aria-label="SEM 测量模型收敛与区分效度" tabIndex={0}>
           <table>
             <thead><tr>
-              <th scope="col">潜变量</th><th scope="col">CR</th><th scope="col">AVE</th><th scope="col">√AVE</th><th scope="col">收敛效度</th><th scope="col">区分效度</th><th scope="col">观测项标准化载荷</th>
+              <th scope="col">潜变量</th><th scope="col">CR</th><th scope="col">AVE</th><th scope="col">√AVE</th><th scope="col">收敛效度</th><th scope="col">区分效度</th><th scope="col">观测项载荷</th>
             </tr></thead>
             <tbody>{result.result.constructs.map((c) => <tr key={c.name}>
               <th scope="row" dir="auto">{c.name}</th>
@@ -661,13 +751,23 @@ function SEMView({ columns, result, busy, onCalculate }: {
               <td>{fmtNum(c.sqrtAve)}</td>
               <td>{c.convergentValid ? '达标' : '偏低'}</td>
               <td>{c.discriminantValid ? '通过' : '未通过'}</td>
-              <td dir="auto">{c.items.map((it) => `${it.column}: ${fmtNum(it.loading)}`).join('；')}</td>
+              <td dir="auto">{c.items.map((it) => it.unstandardizedLoading !== undefined
+                ? `${it.column}: ${fmtNum(it.loading)}（非标 ${fmtNum(it.unstandardizedLoading)}）`
+                : `${it.column}: ${fmtNum(it.loading)}`).join('；')}</td>
             </tr>)}</tbody>
           </table>
         </div>
       </> : <p className="survey-note">{unavailableText(result.unavailableReason)}</p>}
     </div>}
     {columns.length >= 4 ? <>
+      <div className="field">
+        <label htmlFor={`${id}-sem-estimator`}>估计方法</label>
+        <select id={`${id}-sem-estimator`} data-survey-sem-estimator value={estimator} disabled={busy}
+          onChange={(e) => setEstimator(e.currentTarget.value as SurveySEMEstimator)}>
+          <option value="ml_latent_v1">潜在变量极大似然估计（ML SEM · ml_latent_v1）</option>
+          <option value="composite_path_v1">合成分数路径分析（PCA+OLS · composite_path_v1）</option>
+        </select>
+      </div>
       {constructs.map((construct, index) => <div className="survey-adv-construct" key={index}>
         <div className="survey-heading">
           <div className="field">
@@ -750,6 +850,7 @@ function SEMView({ columns, result, busy, onCalculate }: {
         </button>}
         <button type="button" className="button outline" data-survey-sem-submit disabled={!canRun}
           onClick={() => onCalculate({
+            estimator,
             constructs: constructs.map((c) => ({ name: c.name.trim(), columns: c.columns })),
             paths: paths.map((p) => ({ from: p.from.trim(), to: p.to.trim() })),
           })}>
