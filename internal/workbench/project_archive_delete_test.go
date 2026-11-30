@@ -548,3 +548,158 @@ func TestProjectDeleteBlockedByActiveRemoteComparison(t *testing.T) {
 		t.Fatalf("expected 200 deleted:true after remote job reached terminal state, got %d %s", delRes.Code, delRes.Body)
 	}
 }
+
+func TestProjectArchiveReorderedArtifactsRoundtripAndReplayConflict(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	handler := NewHandler(store, nil, HandlerConfig{})
+	ctx := context.Background()
+
+	src, _, err := store.createProject(ctx, createProjectInput{
+		RequestID:  "arc-order-src",
+		Title:      "重排步骤归档往返验证",
+		TemplateID: "experiment",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(createdAtLayout)
+	// Custom reordered stepOrder: checklist runs at index 1 and plan runs at index 2.
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO workflow_runs (run_id, project_id, workflow_key, status, revision, checkpoints, created_at, project_title, options_json)
+		VALUES ('run-reordered-1', ?, 'experiment-v2', 'SUCCEEDED', 1, 0, ?, ?, '{"stepOrder":["scope","checklist","plan"]}')`,
+		src.ProjectID, now, src.Title); err != nil {
+		t.Fatal(err)
+	}
+	wantByName := map[string]string{
+		"experiment-scope.md":     "# Scope\nExact scope artifact body.",
+		"experiment-checklist.md": "# Checklist\nReordered checklist artifact body.",
+		"experiment-plan.md":      "# Plan\nReordered plan artifact body.",
+	}
+	stepBodies := []struct {
+		idx  int
+		id   string
+		body string
+	}{
+		{0, "task-ord-0", wantByName["experiment-scope.md"]},
+		{1, "task-ord-1", wantByName["experiment-checklist.md"]},
+		{2, "task-ord-2", wantByName["experiment-plan.md"]},
+	}
+	for _, s := range stepBodies {
+		if _, err := store.db.ExecContext(ctx, `INSERT INTO tasks (project_id, task_id, instruction, revision, status, created_at, workflow_run_id, workflow_step, markdown, inputs_json)
+			VALUES (?, ?, 'step', 1, 'SUCCEEDED', ?, 'run-reordered-1', ?, ?, '[]')`,
+			src.ProjectID, s.id, now, s.idx, s.body); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Export archive and verify preview preserves true reordered step keys & names.
+	expReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1"+projectsPath+"/"+src.ProjectID+"/archive-export", nil)
+	expRes := httptest.NewRecorder()
+	handler.ServeHTTP(expRes, expReq)
+	if expRes.Code != http.StatusOK {
+		t.Fatalf("archive export failed: %d %s", expRes.Code, expRes.Body)
+	}
+	zipBytes := expRes.Body.Bytes()
+
+	prevReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1"+projectsPath+"/archive-import/preview", bytes.NewReader(zipBytes))
+	prevReq.Header.Set("Content-Type", "application/zip")
+	prevRes := httptest.NewRecorder()
+	handler.ServeHTTP(prevRes, prevReq)
+	if prevRes.Code != http.StatusOK {
+		t.Fatalf("archive preview failed: %d %s", prevRes.Code, prevRes.Body)
+	}
+	var preview ProjectArchivePreview
+	if err := json.Unmarshal(prevRes.Body.Bytes(), &preview); err != nil {
+		t.Fatal(err)
+	}
+	if len(preview.Artifacts) != 3 {
+		t.Fatalf("expected 3 preview artifacts, got %+v", preview.Artifacts)
+	}
+	for _, art := range preview.Artifacts {
+		wantBody, ok := wantByName[art.Name]
+		if !ok {
+			t.Fatalf("unexpected exported artifact name: %+v", art)
+		}
+		sum := sha256.Sum256([]byte(wantBody))
+		if art.SHA256 != hex.EncodeToString(sum[:]) {
+			t.Fatalf("artifact %s digest mismatch (stepOrder wrong?): got %s want %s", art.Name, art.SHA256, hex.EncodeToString(sum[:]))
+		}
+	}
+
+	// 2. Import archive and verify every artifact is listed and downloadable with exact SHA-256.
+	impReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1"+projectsPath+"/archive-import", bytes.NewReader(zipBytes))
+	impReq.Header.Set("Content-Type", "application/zip")
+	impReq.Header.Set("X-Request-Id", "import-reordered-1")
+	impRes := httptest.NewRecorder()
+	handler.ServeHTTP(impRes, impReq)
+	if impRes.Code != http.StatusCreated {
+		t.Fatalf("archive import failed: %d %s", impRes.Code, impRes.Body)
+	}
+	var imported ProjectArchiveImportResult
+	if err := json.Unmarshal(impRes.Body.Bytes(), &imported); err != nil {
+		t.Fatal(err)
+	}
+	if imported.ArtifactCount != 3 {
+		t.Fatalf("expected artifactCount=3, got %+v", imported)
+	}
+
+	listReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+projectsPath+"/"+imported.Project.ProjectID+"/artifacts?kind=artifact", nil)
+	listRes := httptest.NewRecorder()
+	handler.ServeHTTP(listRes, listReq)
+	if listRes.Code != http.StatusOK {
+		t.Fatalf("list imported artifacts failed: %d %s", listRes.Code, listRes.Body)
+	}
+	var listed struct {
+		Items []projectArtifact `json:"items"`
+	}
+	if err := json.Unmarshal(listRes.Body.Bytes(), &listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Items) != 3 {
+		t.Fatalf("expected 3 downloadable artifacts in imported project, got %+v", listed.Items)
+	}
+	for _, item := range listed.Items {
+		wantBody, ok := wantByName[item.Name]
+		if !ok {
+			t.Fatalf("unexpected imported artifact item: %+v", item)
+		}
+		dlReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+item.DownloadURL, nil)
+		dlRes := httptest.NewRecorder()
+		handler.ServeHTTP(dlRes, dlReq)
+		if dlRes.Code != http.StatusOK {
+			t.Fatalf("download imported artifact %s (%s) failed: %d %s", item.Name, item.DownloadURL, dlRes.Code, dlRes.Body)
+		}
+		gotSum := sha256.Sum256(dlRes.Body.Bytes())
+		wantSum := sha256.Sum256([]byte(wantBody))
+		if gotSum != wantSum {
+			t.Fatalf("downloaded artifact %s content mismatch: got %q want %q", item.Name, dlRes.Body.String(), wantBody)
+		}
+	}
+
+	// 3. Reusing the same X-Request-Id with a different archive must return 409 REQUEST_ID_CONFLICT.
+	otherSrc, _, err := store.createProject(ctx, createProjectInput{
+		RequestID:  "arc-order-other",
+		Title:      "另一份不同归档",
+		TemplateID: "freeform",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherExpReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1"+projectsPath+"/"+otherSrc.ProjectID+"/archive-export", nil)
+	otherExpRes := httptest.NewRecorder()
+	handler.ServeHTTP(otherExpRes, otherExpReq)
+	if otherExpRes.Code != http.StatusOK {
+		t.Fatalf("other archive export failed: %d %s", otherExpRes.Code, otherExpRes.Body)
+	}
+	conflictReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1"+projectsPath+"/archive-import", bytes.NewReader(otherExpRes.Body.Bytes()))
+	conflictReq.Header.Set("Content-Type", "application/zip")
+	conflictReq.Header.Set("X-Request-Id", "import-reordered-1")
+	conflictRes := httptest.NewRecorder()
+	handler.ServeHTTP(conflictRes, conflictReq)
+	if conflictRes.Code != http.StatusConflict || !strings.Contains(conflictRes.Body.String(), "REQUEST_ID_CONFLICT") {
+		t.Fatalf("expected 409 REQUEST_ID_CONFLICT for different archive with same X-Request-Id, got %d %s", conflictRes.Code, conflictRes.Body)
+	}
+}

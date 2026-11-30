@@ -52,7 +52,15 @@ const projectArtifactsQuery = `WITH originals(kind, id, name, size, created_at, 
 	SELECT 'artifact', t.task_id, stage.value ->> 'name', length(CAST(t.markdown AS BLOB)), t.created_at,
 		t.workflow_run_id, stage.value ->> 'key', 'text'
 	FROM tasks t JOIN workflow_runs w ON w.run_id = t.workflow_run_id AND w.project_id = t.project_id
-	JOIN json_each(:stages, '$.' || json_quote(w.workflow_key)) stage ON stage.key = t.workflow_step
+	JOIN json_each(:stages, '$.' || json_quote(w.workflow_key)) stage ON (
+		CASE
+			WHEN w.options_json <> '' AND json_valid(w.options_json)
+				AND json_type(w.options_json, '$.stepOrder') = 'array'
+				AND json_array_length(w.options_json, '$.stepOrder') > t.workflow_step
+			THEN (stage.value ->> 'key') = json_extract(w.options_json, '$.stepOrder[' || t.workflow_step || ']')
+			ELSE stage.key = t.workflow_step
+		END
+	)
 	WHERE t.project_id = :project AND t.status = 'SUCCEEDED' AND (:kind = '' OR :kind = 'artifact')
 ), formatted AS (
 	SELECT *, CASE
