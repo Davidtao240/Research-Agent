@@ -25,8 +25,13 @@ func TestRemoteComparisonRecoversOriginalJobAndVerifiesResult(t *testing.T) {
 	}
 	defer worker.Close()
 	var submissions, results, stops, scatterRequests atomic.Int32
+	var gatewayMissing atomic.Bool
 	workerHandler := worker.Handler()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && gatewayMissing.Load() {
+			http.NotFound(w, r)
+			return
+		}
 		if r.Method == http.MethodPut && submissions.Add(1) > 1 {
 			http.Error(w, "fixture disconnected before submission", http.StatusServiceUnavailable)
 			return
@@ -173,12 +178,22 @@ func TestRemoteComparisonRecoversOriginalJobAndVerifiesResult(t *testing.T) {
 	store = open()
 	handler = NewHandler(store, nil, HandlerConfig{ComputeNode: node})
 	request(http.MethodPost, path+"/retrieve", http.StatusConflict)
+	gatewayMissing.Store(true)
+	request(http.MethodPost, path+"/refresh", http.StatusBadGateway)
+	if job := read(http.MethodGet, path); job.JobID != pending.JobID || job.Status != remotePending {
+		t.Fatalf("unexpected receipt after gateway 404: %+v", job)
+	}
+	request(http.MethodPost, path+"/submit", http.StatusBadGateway)
+	if submissions.Load() != 1 {
+		t.Fatal("gateway 404 must not authorize another CSV submission")
+	}
+	gatewayMissing.Store(false)
 	var snapshot struct {
 		Job             computeJob
 		ReportRetrieved bool
 		Scatter         *remoteScatter
 	}
-	if err := json.Unmarshal(request(http.MethodPost, path+"/refresh", http.StatusOK).Body.Bytes(), &snapshot); err != nil {
+	if err := json.Unmarshal(request(http.MethodPost, path+"/submit", http.StatusOK).Body.Bytes(), &snapshot); err != nil {
 		t.Fatal(err)
 	}
 	job := snapshot.Job

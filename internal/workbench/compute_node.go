@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -18,9 +19,10 @@ const computeProbeTimeout = 5 * time.Second
 
 // ComputeNode checks the capabilities of a deployment-configured compute service.
 type ComputeNode struct {
-	base   *url.URL
-	token  string
-	client *http.Client
+	base              *url.URL
+	token             string
+	client            *http.Client
+	activeSubmissions sync.Map // project and task IDs currently submitting a CSV
 }
 
 func NewComputeNode(address, token string) (*ComputeNode, error) {

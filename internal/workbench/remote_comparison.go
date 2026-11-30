@@ -110,7 +110,15 @@ func (node *ComputeNode) jobRequest(ctx context.Context, method, id, suffix, dig
 	}
 	defer res.Body.Close()
 	if res.StatusCode == http.StatusNotFound && method == http.MethodGet {
-		return nil, nil, errRemoteMissing
+		if suffix != "" {
+			return nil, nil, errRemoteMissing
+		}
+		var problem struct{ Error apiError }
+		body, err := io.ReadAll(io.LimitReader(res.Body, 8193))
+		if err == nil && len(body) <= 8192 && json.Unmarshal(body, &problem) == nil && problem.Error.Code == "JOB_NOT_FOUND" {
+			return nil, nil, errRemoteMissing
+		}
+		return nil, nil, errRemoteResponse
 	}
 	if res.StatusCode != http.StatusOK && (method != http.MethodPut || (res.StatusCode != http.StatusCreated && res.StatusCode != http.StatusAccepted)) {
 		return nil, nil, errRemoteResponse
@@ -199,6 +207,14 @@ func registerRemoteComparison(mux *http.ServeMux, store *Store, node *ComputeNod
 func (s *Store) remoteComparisonHandler(node *ComputeNode, action string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx, projectID, taskID := r.Context(), r.PathValue("id"), r.PathValue("taskId")
+		if action == "submit" && node != nil {
+			key := [2]string{projectID, taskID}
+			if _, busy := node.activeSubmissions.LoadOrStore(key, struct{}{}); busy {
+				writeError(w, http.StatusConflict, "COMPUTE_SUBMISSION_IN_PROGRESS", "正在提交此作业，请稍后查询状态。")
+				return
+			}
+			defer node.activeSubmissions.Delete(key)
+		}
 		report, err := readExperimentReport(ctx, s.db, projectID, taskID)
 		if err != nil {
 			writeExperimentEvidenceError(w, err)
@@ -267,6 +283,7 @@ func (s *Store) remoteComparisonHandler(node *ComputeNode, action string) http.H
 			writeError(w, http.StatusServiceUnavailable, "COMPUTE_NODE_UNAVAILABLE", "请先在服务端配置计算节点。")
 			return
 		}
+		newReservation := false
 		if job.JobID == "" {
 			if action != "submit" {
 				writeRemoteComparison(w, node, job)
@@ -274,9 +291,10 @@ func (s *Store) remoteComparisonHandler(node *ComputeNode, action string) http.H
 			}
 			var identifier [16]byte
 			rand.Read(identifier[:])
+			jobID := hex.EncodeToString(identifier[:])
 			if _, err := s.db.ExecContext(ctx, `INSERT INTO remote_comparisons (project_id, task_id, job_id, node_digest, input_sha256)
 				VALUES (?, ?, ?, ?, ?) ON CONFLICT(project_id, task_id) DO NOTHING`, projectID, taskID,
-				hex.EncodeToString(identifier[:]), node.identity(), report.Input.SHA256); err != nil {
+				jobID, node.identity(), report.Input.SHA256); err != nil {
 				writeStoreError(w, "reserve remote comparison", err)
 				return
 			}
@@ -285,6 +303,7 @@ func (s *Store) remoteComparisonHandler(node *ComputeNode, action string) http.H
 				writeStoreError(w, "read reserved comparison", err)
 				return
 			}
+			newReservation = job.JobID == jobID
 		}
 		if job.nodeDigest != node.identity() || job.InputSHA256 != report.Input.SHA256 {
 			writeError(w, http.StatusConflict, "COMPUTE_NODE_CHANGED", "请恢复提交时的计算节点配置，再查询原作业。")
@@ -298,7 +317,7 @@ func (s *Store) remoteComparisonHandler(node *ComputeNode, action string) http.H
 			s.updateRemoteScatter(w, r, node, job, report, action)
 			return
 		}
-		method, source := http.MethodGet, ""
+		method := http.MethodGet
 		if action == "cancel" {
 			if _, err := s.db.ExecContext(ctx, `UPDATE remote_comparisons SET status = 'CANCELLING'
 				WHERE project_id = ? AND task_id = ? AND status IN ('PENDING', 'RUNNING')`, projectID, taskID); err != nil {
@@ -306,17 +325,30 @@ func (s *Store) remoteComparisonHandler(node *ComputeNode, action string) http.H
 				return
 			}
 			method = http.MethodPost
-		} else if action == "submit" && job.Status == remotePending {
-			method = http.MethodPut
-			source, err = s.readExperimentSource(ctx, projectID, report.Input)
-			if err != nil {
-				writeExperimentEvidenceError(w, errExperimentEvidence)
-				return
-			}
 		}
 		nodeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
-		updated, err := node.reconcileJob(nodeCtx, job, method, source)
+		var updated computeJob
+		if !newReservation || action != "submit" {
+			updated, err = node.reconcileJob(nodeCtx, job, method, "")
+		}
+		if action == "submit" && job.Status == remotePending && (newReservation || errors.Is(err, errRemoteMissing)) {
+			current, readErr := readRemoteComparison(ctx, s.db, projectID, taskID)
+			if readErr != nil {
+				writeStoreError(w, "read comparison before submission", readErr)
+				return
+			}
+			if current.Status != remotePending {
+				writeRemoteComparison(w, node, current)
+				return
+			}
+			source, readErr := s.readExperimentSource(ctx, projectID, report.Input)
+			if readErr != nil {
+				writeExperimentEvidenceError(w, errExperimentEvidence)
+				return
+			}
+			updated, err = node.reconcileJob(nodeCtx, job, http.MethodPut, source)
+		}
 		if (err != nil && action == "cancel") || (errors.Is(err, errRemoteMissing) && (job.Status == remotePending || job.Status == taskCancelling)) {
 			current, err2 := readRemoteComparison(ctx, s.db, projectID, taskID)
 			if err2 != nil {
