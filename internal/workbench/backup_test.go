@@ -119,8 +119,12 @@ func TestWorkspaceBackupRestoresVersionsAndRejectsDamagedObjects(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = restored.Close() })
+	beforeBackup, err := store.getProject(ctx, project.ProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	savedProject, err := restored.getProject(ctx, project.ProjectID)
-	if err != nil || savedProject != project {
+	if err != nil || savedProject != beforeBackup {
 		t.Fatalf("project changed: %+v (%v)", savedProject, err)
 	}
 	read := func(file WorkspaceFile, want string) {

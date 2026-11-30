@@ -635,6 +635,14 @@ func (s *Store) createProjectWithWorkflow(ctx context.Context, input createProje
 				return Project{}, nil, false, err
 			}
 			launchedRun = &run
+		} else if startMode == projectStartCollaborate {
+			if err := appendProjectEvent(ctx, tx, project.ProjectID, projectEventProjectLaunch, input.RequestID,
+				"已创建协作项目", map[string]any{
+					"requestId": input.RequestID,
+					"startMode": startMode,
+				}); err != nil {
+				return Project{}, nil, false, err
+			}
 		}
 		if err := tx.Commit(); err != nil {
 			return Project{}, nil, false, err
@@ -694,8 +702,8 @@ func (s *Store) createProjectWithWorkflow(ctx context.Context, input createProje
 		return project, nil, false, nil
 	}
 
-	// No launch receipt: original create did not launch a workflow.
-	if startMode == projectStartWorkflow || project.DefaultTurnMode != defaultMode {
+	// No launch receipt: original create used save_only.
+	if startMode != projectStartSaveOnly {
 		return Project{}, nil, false, errRequestConflict
 	}
 	return project, nil, false, nil
