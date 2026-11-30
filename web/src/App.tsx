@@ -63,8 +63,12 @@ function sameSelection(a: Selection, b: Selection) {
 
 function projectUrl(projectId: string | null, target?: ProjectTarget) {
   const url = new URL(window.location.href)
+  const previousProject = url.searchParams.get('project')
   if (projectId === null) url.searchParams.delete('project')
   else url.searchParams.set('project', projectId)
+  if (projectId === null || projectId !== previousProject || target) {
+    url.searchParams.delete('tab')
+  }
   if (projectId !== null && target?.taskId) url.searchParams.set('task', target.taskId)
   else url.searchParams.delete('task')
   if (projectId !== null && target?.workflowRunId) url.searchParams.set('workflowRun', target.workflowRunId)

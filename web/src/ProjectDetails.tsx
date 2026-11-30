@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import type { MouseEvent } from 'react'
 import {
   ChatIcon, CloseIcon, DiagramIcon, LabIcon, ManuscriptIcon, MaterialsIcon,
   OverviewIcon, SettingsIcon, SparkleIcon, WorkflowIcon,
@@ -95,6 +96,53 @@ function readManuscriptSelections(key: string): ManuscriptSelection[] {
   }
 }
 
+const validDomainTabs = new Set<ProjectDomainTab>([
+  'overview', 'workflow', 'manuscript', 'materials', 'compute', 'diagrams', 'conversation', 'settings',
+])
+
+function tabFromHash(hash: string): ProjectDomainTab | undefined {
+  switch (hash.replace(/^#/, '')) {
+    case 'project-workspace':
+    case 'workspace-bundle':
+      return 'manuscript'
+    case 'project-workflow':
+      return 'workflow'
+    case 'project-diagrams':
+      return 'diagrams'
+    case 'conversation-title':
+      return 'conversation'
+    default:
+      return undefined
+  }
+}
+
+function tabFromLocation(): ProjectDomainTab | undefined {
+  if (typeof window === 'undefined') return undefined
+  const hashTab = tabFromHash(window.location.hash)
+  if (hashTab) return hashTab
+  const param = new URLSearchParams(window.location.search).get('tab')
+  if (param && validDomainTabs.has(param as ProjectDomainTab)) return param as ProjectDomainTab
+  return undefined
+}
+
+function focusFragmentTarget(hash: string) {
+  const id = hash.replace(/^#/, '')
+  if (!id) return
+  window.requestAnimationFrame(() => {
+    const target = document.getElementById(id)
+    if (!target) return
+    if (target instanceof HTMLDetailsElement) target.open = true
+    target.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    if (target instanceof HTMLDetailsElement) {
+      target.querySelector<HTMLElement>('summary')?.focus()
+    } else if (target.tabIndex >= 0 || target.matches('a,button,input,select,textarea')) {
+      target.focus()
+    } else {
+      target.querySelector<HTMLElement>('h2,h3,h4,summary,button,a,input')?.focus()
+    }
+  })
+}
+
 function initialDomainTab(
   launch?: CreateProjectLaunchOptions,
   taskLink?: TaskLink,
@@ -105,7 +153,7 @@ function initialDomainTab(
   if (taskLink) return 'compute'
   if (reviewLink) return 'overview'
   if (launch?.startMode === 'collaborate') return 'conversation'
-  return 'overview'
+  return tabFromLocation() ?? 'overview'
 }
 
 export function ProjectDetails({
@@ -140,6 +188,21 @@ export function ProjectDetails({
   const [acceptanceDraft, setAcceptanceDraft] = useState<{ file: FileRecord; openId: number }>()
   const [taskUpdates, setTaskUpdates] = useState<Task[]>([])
 
+  const selectTab = useCallback((nextTab: ProjectDomainTab, options?: { pushHistory?: boolean; hash?: string }) => {
+    setActiveTab(nextTab)
+    if (options?.pushHistory !== false && typeof window !== 'undefined') {
+      const url = new URL(window.location.href)
+      const currentTabParam = url.searchParams.get('tab')
+      const nextHash = options?.hash ? (options.hash.startsWith('#') ? options.hash : `#${options.hash}`) : ''
+      if (nextTab === 'overview') url.searchParams.delete('tab')
+      else url.searchParams.set('tab', nextTab)
+      url.hash = nextHash
+      const changed = currentTabParam !== url.searchParams.get('tab') || window.location.hash !== url.hash
+      if (changed) window.history.pushState(null, '', url.href)
+    }
+    if (options?.hash) focusFragmentTarget(options.hash)
+  }, [])
+
   useEffect(() => {
     if (workflowRunLink) setActiveTab('workflow')
     else if (taskLink) setActiveTab('compute')
@@ -147,8 +210,40 @@ export function ProjectDetails({
   }, [workflowRunLink, taskLink, reviewLink])
 
   useEffect(() => {
-    if (requestedTab) setActiveTab(requestedTab.tab)
-  }, [requestedTab])
+    if (requestedTab) selectTab(requestedTab.tab, { pushHistory: true })
+  }, [requestedTab, selectTab])
+
+  useEffect(() => {
+    function syncTabFromUrl() {
+      const urlTab = tabFromLocation()
+      if (urlTab) setActiveTab(urlTab)
+      else setActiveTab('overview')
+      if (window.location.hash) focusFragmentTarget(window.location.hash)
+    }
+    window.addEventListener('popstate', syncTabFromUrl)
+    window.addEventListener('hashchange', syncTabFromUrl)
+    return () => {
+      window.removeEventListener('popstate', syncTabFromUrl)
+      window.removeEventListener('hashchange', syncTabFromUrl)
+    }
+  }, [])
+
+  const handleFragmentNavigation = useCallback((event: MouseEvent<HTMLDivElement>) => {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+    const target = event.target
+    if (!(target instanceof Element)) return
+    const anchor = target.closest<HTMLAnchorElement>('a[href^="#"]')
+    if (!anchor) return
+    const hash = anchor.getAttribute('href') ?? ''
+    const mappedTab = tabFromHash(hash)
+    if (!mappedTab) return
+    event.preventDefault()
+    if (mappedTab === 'conversation' && copilotOpen) {
+      focusFragmentTarget(hash)
+      return
+    }
+    selectTab(mappedTab, { pushHistory: true, hash })
+  }, [copilotOpen, selectTab])
 
   const refreshWorkflow = useCallback(() => setWorkflowRefresh((version) => version + 1), [])
 
@@ -166,7 +261,7 @@ export function ProjectDetails({
   function reviewAppliedFile(file: FileRecord) {
     setAcceptanceDraft((current) => ({ file, openId: (current?.openId ?? 0) + 1 }))
     refreshWorkflow()
-    if (hasWorkflow) setActiveTab('workflow')
+    if (hasWorkflow) selectTab('workflow', { pushHistory: true, hash: '#project-workflow' })
   }
 
   function addWorkspacePath(path: string) {
@@ -315,7 +410,7 @@ export function ProjectDetails({
   )
 
   return (
-    <div className="workspace-split" data-copilot-open={showDockedCopilot}>
+    <div className="workspace-split" data-copilot-open={showDockedCopilot} onClick={handleFragmentNavigation}>
       <div className="workspace-primary-col">
         {/* Project Context Banner & Horizontal Domain Tab Rail */}
         <header className="project-banner">
@@ -344,7 +439,7 @@ export function ProjectDetails({
                   role="tab"
                   className="domain-tab"
                   aria-selected={effectiveTab === tab.id}
-                  onClick={() => setActiveTab(tab.id)}
+                  onClick={() => selectTab(tab.id, { pushHistory: true })}
                 >
                   <IconComp size={15} />
                   <span>{tab.label}</span>
