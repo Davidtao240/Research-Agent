@@ -58,9 +58,9 @@ type SEMFitIndices struct {
 	ChiSquare float64  `json:"chiSquare"`
 	DF        int      `json:"df"`
 	PValue    *float64 `json:"pValue,omitempty"`
-	CFI       float64  `json:"cfi"`
-	TLI       float64  `json:"tli"`
-	RMSEA     float64  `json:"rmsea"`
+	CFI       *float64 `json:"cfi,omitempty"`
+	TLI       *float64 `json:"tli,omitempty"`
+	RMSEA     *float64 `json:"rmsea,omitempty"`
 	SRMR      float64  `json:"srmr"`
 }
 
@@ -226,20 +226,13 @@ func (a *semAccumulator) finish() *SEM {
 	result := &a.SEM
 	if a.Estimator == SEMEstimatorMLLatent {
 		mlOut := estimateLatentML(a.Constructs, a.constructSlices, a.edges, a.Paths, a.rows, true)
-		if mlOut.unavailable != "" {
-			result.UnavailableReason = mlOut.unavailable
-			if mlOut.iterations > 0 {
-				conv := mlOut.converged
-				result.Converged = &conv
-				result.Iterations = mlOut.iterations
-			}
-			result.Warnings = mlOut.warnings
-			return result
-		}
-		conv := mlOut.converged
-		result.Converged = &conv
+		result.Converged = mlOut.converged
 		result.Iterations = mlOut.iterations
 		result.Warnings = mlOut.warnings
+		if mlOut.unavailable != "" {
+			result.UnavailableReason = mlOut.unavailable
+			return result
+		}
 		result.Result = &SEMResult{
 			Constructs:        mlOut.cfaResult.Constructs,
 			Paths:             mlOut.semPaths,
@@ -445,56 +438,7 @@ func computeSEMFitIndices(
 		}
 	}
 	fML := logDetSigma + trace - logDetS - float64(p)
-	chiSquare := max(0.0, float64(n-1)*fML)
-
-	// Independence (null) baseline model: Sigma_0 = I_p.
-	chiNull := max(0.0, -float64(n-1)*logDetS)
-	dfNull := p * (p - 1) / 2
-	if dfNull <= 0 {
-		return nil
-	}
-
-	dModel := max(0.0, chiSquare-float64(df))
-	dNull := max(0.0, chiNull-float64(dfNull))
-	cfi := 1.0
-	if dNull > 0 {
-		cfi = max(0.0, min(1.0, 1.0-dModel/dNull))
-	}
-
-	rNull := chiNull / float64(dfNull)
-	rModel := chiSquare / float64(df)
-	tli := 1.0
-	if rNull > 1.0 {
-		tli = (rNull - rModel) / (rNull - 1.0)
-	}
-
-	rmsea := math.Sqrt(max(0.0, (chiSquare-float64(df))/(float64(df)*float64(n-1))))
-
-	var sumSq float64
-	for i := range p {
-		for j := i; j < p; j++ {
-			d := obsCorr[i][j] - sigmaHat[i][j]
-			sumSq += d * d
-		}
-	}
-	srmr := math.Sqrt(2.0 * sumSq / float64(p*(p+1)))
-
-	for _, v := range []float64{chiSquare, cfi, tli, rmsea, srmr} {
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return nil
-		}
-	}
-
-	pVal := chiSquareUpperTail(chiSquare, df)
-	return &SEMFitIndices{
-		ChiSquare: chiSquare,
-		DF:        df,
-		PValue:    &pVal,
-		CFI:       cfi,
-		TLI:       tli,
-		RMSEA:     rmsea,
-		SRMR:      srmr,
-	}
+	return computeCovarianceFitIndices(obsCorr, logDetS, sigmaHat, fML, n, df)
 }
 
 func matMul(a, b [][]float64) [][]float64 {

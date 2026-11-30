@@ -3,6 +3,7 @@ package survey
 import (
 	"encoding/json"
 	"math"
+	"math/bits"
 	"strings"
 	"testing"
 )
@@ -167,7 +168,7 @@ func TestLatentMLCFAMatchesPythonBenchmark(t *testing.T) {
 	}
 	assertNear(t, "ML CFA latent corr", res.CorrelationMatrix[0][1], 0.665312, 1e-3)
 
-	if res.FitIndices == nil || res.FitIndices.PValue == nil {
+	if res.FitIndices == nil || res.FitIndices.PValue == nil || res.FitIndices.CFI == nil || res.FitIndices.TLI == nil || res.FitIndices.RMSEA == nil {
 		t.Fatalf("expected ML CFA fitIndices with pValue, got %+v", res.FitIndices)
 	}
 	fi := res.FitIndices
@@ -175,15 +176,15 @@ func TestLatentMLCFAMatchesPythonBenchmark(t *testing.T) {
 		t.Fatalf("ML CFA df got %d, want 8", fi.DF)
 	}
 	assertNear(t, "ML CFA chi2", fi.ChiSquare, 7.224113, 1e-3)
-	assertNear(t, "ML CFA CFI", fi.CFI, 1.000000, 1e-3)
-	assertNear(t, "ML CFA TLI", fi.TLI, 1.004598, 1e-3)
-	assertNear(t, "ML CFA RMSEA", fi.RMSEA, 0.000000, 1e-3)
+	assertNear(t, "ML CFA CFI", *fi.CFI, 1.000000, 1e-3)
+	assertNear(t, "ML CFA TLI", *fi.TLI, 1.004598, 1e-3)
+	assertNear(t, "ML CFA RMSEA", *fi.RMSEA, 0.000000, 1e-3)
 	assertNear(t, "ML CFA SRMR", fi.SRMR, 0.029193, 1e-3)
 	if *fi.PValue <= 0 || *fi.PValue > 1 {
 		t.Fatalf("invalid ML CFA p-value: %v", *fi.PValue)
 	}
 	t.Logf("Go ML CFA: iter=%d chi2=%.6f df=%d p=%.6f cfi=%.6f tli=%.6f rmsea=%.6f srmr=%.6f phi=%.6f",
-		cfa.Iterations, fi.ChiSquare, fi.DF, *fi.PValue, fi.CFI, fi.TLI, fi.RMSEA, fi.SRMR, res.CorrelationMatrix[0][1])
+		cfa.Iterations, fi.ChiSquare, fi.DF, *fi.PValue, *fi.CFI, *fi.TLI, *fi.RMSEA, fi.SRMR, res.CorrelationMatrix[0][1])
 }
 
 func TestLatentMLSEMMatchesPythonBenchmark(t *testing.T) {
@@ -246,7 +247,7 @@ func TestLatentMLSEMMatchesPythonBenchmark(t *testing.T) {
 	assertNear(t, "ML SEM R2(M)", *res.Endogenous[0].RSquared, 0.428521, 1e-3)
 	assertNear(t, "ML SEM R2(Y)", *res.Endogenous[1].RSquared, 0.831808, 1e-3)
 
-	if res.FitIndices == nil || res.FitIndices.PValue == nil {
+	if res.FitIndices == nil || res.FitIndices.PValue == nil || res.FitIndices.CFI == nil || res.FitIndices.TLI == nil || res.FitIndices.RMSEA == nil {
 		t.Fatalf("expected ML SEM fitIndices with pValue, got %+v", res.FitIndices)
 	}
 	fi := res.FitIndices
@@ -254,12 +255,12 @@ func TestLatentMLSEMMatchesPythonBenchmark(t *testing.T) {
 		t.Fatalf("ML SEM df got %d, want 24", fi.DF)
 	}
 	assertNear(t, "ML SEM chi2", fi.ChiSquare, 25.559329, 1e-3)
-	assertNear(t, "ML SEM CFI", fi.CFI, 0.997148, 1e-3)
-	assertNear(t, "ML SEM TLI", fi.TLI, 0.995722, 1e-3)
-	assertNear(t, "ML SEM RMSEA", fi.RMSEA, 0.025618, 1e-3)
+	assertNear(t, "ML SEM CFI", *fi.CFI, 0.997148, 1e-3)
+	assertNear(t, "ML SEM TLI", *fi.TLI, 0.995722, 1e-3)
+	assertNear(t, "ML SEM RMSEA", *fi.RMSEA, 0.025618, 1e-3)
 	assertNear(t, "ML SEM SRMR", fi.SRMR, 0.036144, 1e-3)
 	t.Logf("Go ML SEM: iter=%d chi2=%.6f df=%d p=%.6f cfi=%.6f tli=%.6f rmsea=%.6f srmr=%.6f betas=[%.6f, %.6f, %.6f] R2=[%.6f, %.6f]",
-		sem.Iterations, fi.ChiSquare, fi.DF, *fi.PValue, fi.CFI, fi.TLI, fi.RMSEA, fi.SRMR,
+		sem.Iterations, fi.ChiSquare, fi.DF, *fi.PValue, *fi.CFI, *fi.TLI, *fi.RMSEA, fi.SRMR,
 		res.Paths[0].Beta, res.Paths[1].Beta, res.Paths[2].Beta,
 		*res.Endogenous[0].RSquared, *res.Endogenous[1].RSquared)
 }
@@ -362,6 +363,119 @@ func TestLatentMLIdentifiabilitySingularityAndEdgeCases(t *testing.T) {
 	}
 }
 
+func TestLatentMLWithholdsLocallyUnidentifiedResults(t *testing.T) {
+	// Two internally correlated indicator pairs with zero cross-construct correlation.
+	// The observed covariance is positive definite and the model has df=1, but each
+	// pair identifies only its loading product when the latent correlation/path is zero.
+	var csv strings.Builder
+	csv.WriteString("x1,x2,y1,y2\n")
+	for row := range 16 {
+		contrast := func(col uint) float64 { return 1 - 2*float64(bits.OnesCount(uint(row)&col)%2) }
+		csv.WriteString(strings.Join([]string{
+			jsonNum(contrast(1)), jsonNum(0.6*contrast(1) + 0.8*contrast(2)),
+			jsonNum(contrast(4)), jsonNum(0.6*contrast(4) + 0.8*contrast(8)),
+		}, ",") + "\n")
+	}
+	constructs := []CFAConstructOptions{
+		{Name: "X", Columns: []string{"x1", "x2"}},
+		{Name: "Y", Columns: []string{"y1", "y2"}},
+	}
+	report, err := Analyze(strings.NewReader(csv.String()), Options{
+		CFA: &CFAOptions{Constructs: constructs, Estimator: CFAEstimatorMLLatent},
+		SEM: &SEMOptions{Constructs: constructs, Paths: []SEMPathOptions{{From: "X", To: "Y"}}, Estimator: SEMEstimatorMLLatent},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfa := report.CFA; cfa.Result != nil || cfa.UnavailableReason != "LOCAL_IDENTIFICATION_FAILED" || cfa.Converged == nil || !*cfa.Converged {
+		t.Errorf("CFA should converge but withhold locally unidentified results: %+v", cfa)
+	}
+	if sem := report.SEM; sem.Result != nil || sem.UnavailableReason != "LOCAL_IDENTIFICATION_FAILED" || sem.Converged == nil || !*sem.Converged {
+		t.Errorf("SEM should converge but withhold locally unidentified results: %+v", sem)
+	}
+}
+
+func TestLatentMLFisherRejectsNearlyUnidentifiedParameters(t *testing.T) {
+	// Two indicator pairs have full formal rank for nonzero factor correlation,
+	// but it becomes numerically impossible to separate each pair's loadings as
+	// that correlation approaches zero.
+	spec, reason := buildMLSpec(nil, [][2]int{{0, 2}, {2, 4}}, nil, false)
+	if reason != "" {
+		t.Fatal(reason)
+	}
+	logErrorVariance := math.Log(0.36 - mlThetaFloor)
+	params := []float64{0.8, 0.8, 0.8, 0.8, 0.2, logErrorVariance, logErrorVariance, logErrorVariance, logErrorVariance}
+	if computeFisherCovariance(spec, params, spec.forward(params), 100) == nil {
+		t.Fatal("moderate factor correlation should identify both loading pairs")
+	}
+	params[spec.offCorr] = 3e-6
+	if computeFisherCovariance(spec, params, spec.forward(params), 100) != nil {
+		t.Fatal("near-zero factor correlation should fail the numerical rank check")
+	}
+}
+
+func TestLatentMLFitIndicesWithWeakBaseline(t *testing.T) {
+	// A two-variable correlation matrix with χ²_baseline = 0.5 < df_baseline = 1.
+	// Provide two target discrepancies so the zero denominator and positive target
+	// denominator cases of CFI are distinguishable, even though TLI is unavailable for both.
+	const n, df = 21, 1
+	logDet := -0.5 / float64(n-1)
+	rho := math.Sqrt(-math.Expm1(logDet))
+	obs := [][]float64{{1, rho}, {rho, 1}}
+	for _, tc := range []struct {
+		name       string
+		modelChiSq float64
+		wantCFI    string
+	}{
+		{name: "both excesses zero", modelChiSq: 0.75},
+		{name: "positive target excess", modelChiSq: 1.25, wantCFI: "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fit := fitIndicesJSON(t, computeCovarianceFitIndices(obs, logDet, obs, tc.modelChiSq/float64(n-1), n, df))
+			if got := string(fit["cfi"]); got != tc.wantCFI {
+				t.Errorf("CFI JSON = %q, want %q (empty means omitted)", got, tc.wantCFI)
+			}
+			if _, ok := fit["tli"]; ok {
+				t.Errorf("weak baseline should omit TLI: %s", fit["tli"])
+			}
+			for _, field := range []string{"chiSquare", "pValue", "rmsea", "srmr"} {
+				if _, ok := fit[field]; !ok {
+					t.Errorf("weak baseline should retain %s", field)
+				}
+			}
+		})
+	}
+}
+
+func TestLatentMLFitIndicesWithZeroDegreesOfFreedom(t *testing.T) {
+	obs := [][]float64{{1, 0.5}, {0.5, 1}}
+	fit := fitIndicesJSON(t, computeCovarianceFitIndices(obs, math.Log(0.75), obs, 0, 21, 0))
+	for _, field := range []string{"pValue", "cfi", "tli", "rmsea"} {
+		if _, ok := fit[field]; ok {
+			t.Errorf("df=0 should omit %s, got %s", field, fit[field])
+		}
+	}
+	if string(fit["chiSquare"]) != "0" || string(fit["srmr"]) != "0" {
+		t.Errorf("df=0 should retain descriptive fit: %v", fit)
+	}
+}
+
+func fitIndicesJSON(t *testing.T, fit *SEMFitIndices) map[string]json.RawMessage {
+	t.Helper()
+	if fit == nil {
+		t.Fatal("expected fit indices")
+	}
+	b, err := json.Marshal(fit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(b, &fields); err != nil {
+		t.Fatal(err)
+	}
+	return fields
+}
+
 func TestLegacyScreeningAndCompositeReportsBackwardCompatible(t *testing.T) {
 	// 1. Default (omitted) estimator explicitly labels pca_screening_v1 / composite_path_v1.
 	rep, err := Analyze(strings.NewReader(mlBenchmarkCSV), Options{
@@ -401,7 +515,8 @@ func TestLegacyScreeningAndCompositeReportsBackwardCompatible(t *testing.T) {
 					{"name":"B","items":[{"column":"m1","loading":0.88},{"column":"m2","loading":0.80}],"cr":0.83,"ave":0.71,"sqrtAve":0.842,"maxInterConstructAbsCorr":0.4,"convergentValid":true,"discriminantValid":true}
 				],
 				"correlationMatrix": [[1,0.4],[0.4,1]],
-				"discriminantValid": true
+				"discriminantValid": true,
+				"fitIndices": {"chiSquare": 4.3, "df": 1, "pValue": 0.04, "cfi": 0.92, "tli": 0.88, "rmsea": 0.06, "srmr": 0.05}
 			}
 		}
 	}`
@@ -410,7 +525,11 @@ func TestLegacyScreeningAndCompositeReportsBackwardCompatible(t *testing.T) {
 		t.Fatalf("failed to unmarshal legacy report JSON: %v", err)
 	}
 	if decoded.CFA == nil || decoded.CFA.Result == nil || decoded.CFA.Estimator != "" || decoded.CFA.MethodVersion != "" {
-		t.Fatalf("unexpected decoded legacy CFA: %+v", decoded.CFA)
+		t.Fatalf("unexpected decoded historical CFA: %+v", decoded.CFA)
+	}
+	fit := decoded.CFA.Result.FitIndices
+	if fit == nil || fit.CFI == nil || *fit.CFI != 0.92 || fit.TLI == nil || *fit.TLI != 0.88 || fit.RMSEA == nil || *fit.RMSEA != 0.06 {
+		t.Fatalf("expected historical numeric fit indices to decode unchanged: %+v", fit)
 	}
 
 	// 3. MapSettings preserves estimator choice.

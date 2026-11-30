@@ -53,14 +53,14 @@ type mlSpec struct {
 }
 
 type mlEstimateOutput struct {
-	cfaResult    *CFAResult
-	semPaths     []SEMPathResult
-	endogenous   []SEMEndogenousResult
-	fitIndices   *SEMFitIndices
-	converged    bool
-	iterations   int
-	warnings     []string
-	unavailable  string
+	cfaResult   *CFAResult
+	semPaths    []SEMPathResult
+	endogenous  []SEMEndogenousResult
+	fitIndices  *SEMFitIndices
+	converged   *bool
+	iterations  int
+	warnings    []string
+	unavailable string
 }
 
 func buildMLSpec(constructs []CFAConstructOptions, constructSlices [][2]int, edges []semEdge, isSEM bool) (*mlSpec, string) {
@@ -703,8 +703,9 @@ func estimateLatentML(
 	xOpt, fML, gradNorm, iters, converged := bfgsOptimize(spec, x0, obsCorr, logDetObs)
 	st := spec.forward(xOpt)
 	if !st.ok || math.IsNaN(fML) || math.IsInf(fML, 0) {
+		converged = false
 		return mlEstimateOutput{
-			converged:   false,
+			converged:   &converged,
 			iterations:  iters,
 			unavailable: "NON_CONVERGENT",
 		}
@@ -750,18 +751,19 @@ func estimateLatentML(
 		}
 	}
 
-	// Compute asymptotic parameter covariance matrix via Expected Fisher Information:
-	// I_{ab} = 0.5 * tr(Sigma^{-1} * dSigma/dtheta_a * Sigma^{-1} * dSigma/dtheta_b)
-	paramCov, infoSingular := computeFisherCovariance(spec, xOpt, st, n)
-	if infoSingular {
-		warnings = append(warnings, "信息矩阵接近奇异（可能存在局部弱识别或边界参数），标准误已采用稳健正则化估计。")
+	// A stationary optimum can still have locally unidentified parameters.
+	paramCov := computeFisherCovariance(spec, xOpt, st, n)
+	if paramCov == nil {
+		return mlEstimateOutput{
+			converged:   &converged,
+			iterations:  iters,
+			warnings:    warnings,
+			unavailable: "LOCAL_IDENTIFICATION_FAILED",
+		}
 	}
 
 	// Helper for delta-method SE of any scalar function g(params)
 	deltaSE := func(fn func(p []float64) float64) (float64, bool) {
-		if paramCov == nil {
-			return 0, false
-		}
 		const eps = 1e-6
 		gVec := make([]float64, spec.q)
 		pTmp := make([]float64, spec.q)
@@ -895,7 +897,7 @@ func estimateLatentML(
 	}
 
 	// Fit indices
-	fitIndices := computeMLFitIndices(obsCorr, logDetObs, st.sigma, fML, n, spec.p, spec.df)
+	fitIndices := computeCovarianceFitIndices(obsCorr, logDetObs, st.sigma, fML, n, spec.df)
 
 	cfaRes := &CFAResult{
 		Constructs:        constructResults,
@@ -907,7 +909,7 @@ func estimateLatentML(
 	out := mlEstimateOutput{
 		cfaResult:  cfaRes,
 		fitIndices: fitIndices,
-		converged:  converged,
+		converged:  &converged,
 		iterations: iters,
 		warnings:   warnings,
 	}
@@ -981,7 +983,9 @@ func estimateLatentML(
 	return out
 }
 
-func computeFisherCovariance(spec *mlSpec, xOpt []float64, st mlForwardState, n int) ([][]float64, bool) {
+// computeFisherCovariance returns nil when the fitted covariance Jacobian lacks
+// numerical full rank, making ordinary Fisher standard errors unreliable.
+func computeFisherCovariance(spec *mlSpec, xOpt []float64, st mlForwardState, n int) [][]float64 {
 	q := spec.q
 	p := spec.p
 	const eps = 1e-6
@@ -998,11 +1002,7 @@ func computeFisherCovariance(spec *mlSpec, xOpt []float64, st mlForwardState, n 
 		stm := spec.forward(pTmp)
 		pTmp[a] = orig
 		if !stp.ok || !stm.ok {
-			mList[a] = make([][]float64, p)
-			for i := range p {
-				mList[a][i] = make([]float64, p)
-			}
-			continue
+			return nil
 		}
 		dSig := make([][]float64, p)
 		for i := range p {
@@ -1034,17 +1034,18 @@ func computeFisherCovariance(spec *mlSpec, xOpt []float64, st mlForwardState, n 
 	}
 
 	invInfo, _, ok := choleskyInvertAndLogDet(info)
-	singular := false
 	if !ok {
-		singular = true
-		// Add small ridge regularization to invert near-singular Fisher matrix
-		for i := range q {
-			info[i][i] += 1e-6
-		}
-		invInfo, _, ok = choleskyInvertAndLogDet(info)
-		if !ok {
-			return nil, true
-		}
+		return nil
+	}
+
+	// Cholesky can succeed for a numerically rank-deficient Fisher matrix.
+	// Bound its condition number in the fitted parameterization, using the
+	// induced infinity norm. Fisher is a Gram matrix, so a reciprocal
+	// condition below 1e-10 corresponds to loss of precision in the derivatives.
+	const minReciprocalCondition = 1e-10
+	condition := matrixInfNorm(info) * matrixInfNorm(invInfo)
+	if !(condition <= 1/minReciprocalCondition) {
+		return nil
 	}
 
 	scale := 1.0 / float64(n-1)
@@ -1053,37 +1054,24 @@ func computeFisherCovariance(spec *mlSpec, xOpt []float64, st mlForwardState, n 
 			invInfo[i][j] *= scale
 		}
 	}
-	return invInfo, singular
+	return invInfo
 }
 
-func computeMLFitIndices(obsCorr [][]float64, logDetObs float64, sigmaHat [][]float64, fML float64, n, p, df int) *SEMFitIndices {
-	chiSquare := max(0.0, float64(n-1)*fML)
-	chiNull := max(0.0, -float64(n-1)*logDetObs)
-	dfNull := p * (p - 1) / 2
-
-	var pVal *float64
-	cfi := 1.0
-	tli := 1.0
-	rmsea := 0.0
-	if df > 0 && dfNull > 0 {
-		pv := chiSquareUpperTail(chiSquare, df)
-		pVal = &pv
-
-		dModel := max(0.0, chiSquare-float64(df))
-		dNull := max(0.0, chiNull-float64(dfNull))
-		if dNull > 0 {
-			cfi = max(0.0, min(1.0, 1.0-dModel/dNull))
+func matrixInfNorm(matrix [][]float64) float64 {
+	var norm float64
+	for _, row := range matrix {
+		var sum float64
+		for _, x := range row {
+			sum += math.Abs(x)
 		}
-
-		rNull := chiNull / float64(dfNull)
-		rModel := chiSquare / float64(df)
-		if rNull > 1.0 {
-			tli = (rNull - rModel) / (rNull - 1.0)
-		}
-
-		rmsea = math.Sqrt(max(0.0, (chiSquare-float64(df))/(float64(df)*float64(n-1))))
+		norm = max(norm, sum)
 	}
+	return norm
+}
 
+func computeCovarianceFitIndices(obsCorr [][]float64, logDetObs float64, sigmaHat [][]float64, fML float64, n, df int) *SEMFitIndices {
+	p := len(obsCorr)
+	chiSquare := max(0.0, float64(n-1)*fML)
 	var sumSq float64
 	for i := range p {
 		for j := i; j < p; j++ {
@@ -1092,22 +1080,41 @@ func computeMLFitIndices(obsCorr [][]float64, logDetObs float64, sigmaHat [][]fl
 		}
 	}
 	srmr := math.Sqrt(2.0 * sumSq / float64(p*(p+1)))
+	if math.IsNaN(chiSquare) || math.IsInf(chiSquare, 0) || math.IsNaN(srmr) || math.IsInf(srmr, 0) {
+		return nil
+	}
 
-	for _, v := range []float64{chiSquare, cfi, tli, rmsea, srmr} {
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return nil
+	fit := &SEMFitIndices{ChiSquare: chiSquare, DF: df, SRMR: srmr}
+	if df <= 0 {
+		return fit
+	}
+
+	pVal := chiSquareUpperTail(chiSquare, df)
+	fit.PValue = &pVal
+	modelExcess := chiSquare - float64(df)
+	rmsea := math.Sqrt(max(0.0, modelExcess/float64(df)/float64(n-1)))
+	fit.RMSEA = &rmsea
+
+	// The independence model has Sigma_0 = I. Treat numerically zero excess
+	// discrepancy as zero before dividing, especially when TLI's baseline is weak.
+	dfNull := float64(p * (p - 1) / 2)
+	nullExcess := max(0.0, -float64(n-1)*logDetObs) - dfNull
+	const excessTolerance = 1e-10
+	if math.Abs(nullExcess) <= excessTolerance*dfNull {
+		nullExcess = 0
+	}
+	dModel := max(0.0, modelExcess)
+	if denominator := max(dModel, nullExcess); denominator > excessTolerance {
+		cfi := 1 - dModel/denominator
+		fit.CFI = &cfi
+	}
+	if dfNull > 0 && nullExcess > 0 {
+		tli := 1 - (modelExcess/float64(df))/(nullExcess/dfNull)
+		if !math.IsNaN(tli) && !math.IsInf(tli, 0) {
+			fit.TLI = &tli
 		}
 	}
-
-	return &SEMFitIndices{
-		ChiSquare: chiSquare,
-		DF:        df,
-		PValue:    pVal,
-		CFI:       cfi,
-		TLI:       tli,
-		RMSEA:     rmsea,
-		SRMR:      srmr,
-	}
+	return fit
 }
 
 func quickOLSPaths(constructs []CFAConstructOptions, edges []semEdge, paths []SEMPathOptions, stdScores [][]float64) ([]SEMPathResult, map[int]float64) {

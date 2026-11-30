@@ -200,30 +200,33 @@ func TestSEMPathModelMatchNumPyAndValidation(t *testing.T) {
 	if fi.ChiSquare < 0 || math.IsNaN(fi.ChiSquare) || math.IsInf(fi.ChiSquare, 0) {
 		t.Fatalf("invalid SEM chiSquare: %v", fi.ChiSquare)
 	}
-	if fi.CFI < 0 || fi.CFI > 1 || math.IsNaN(fi.CFI) {
-		t.Fatalf("SEM CFI out of [0,1]: %v", fi.CFI)
+	if fi.CFI == nil || fi.TLI == nil || fi.RMSEA == nil {
+		t.Fatalf("expected all fit indices for this reference model: %+v", fi)
 	}
-	if math.IsNaN(fi.TLI) || math.IsInf(fi.TLI, 0) {
-		t.Fatalf("invalid SEM TLI: %v", fi.TLI)
+	if *fi.CFI < 0 || *fi.CFI > 1 || math.IsNaN(*fi.CFI) {
+		t.Fatalf("SEM CFI out of [0,1]: %v", *fi.CFI)
 	}
-	if fi.RMSEA < 0 || math.IsNaN(fi.RMSEA) || math.IsInf(fi.RMSEA, 0) {
-		t.Fatalf("invalid SEM RMSEA: %v", fi.RMSEA)
+	if math.IsNaN(*fi.TLI) || math.IsInf(*fi.TLI, 0) {
+		t.Fatalf("invalid SEM TLI: %v", *fi.TLI)
+	}
+	if *fi.RMSEA < 0 || math.IsNaN(*fi.RMSEA) || math.IsInf(*fi.RMSEA, 0) {
+		t.Fatalf("invalid SEM RMSEA: %v", *fi.RMSEA)
 	}
 	if fi.SRMR < 0 || fi.SRMR > 1 || math.IsNaN(fi.SRMR) {
 		t.Fatalf("invalid SEM SRMR: %v", fi.SRMR)
 	}
 	// Independently verify RMSEA formula from chiSquare, df, and n=15.
 	wantRMSEA := math.Sqrt(math.Max(0, (fi.ChiSquare-float64(fi.DF))/(float64(fi.DF)*14.0)))
-	assertWeightedNear(t, "SEM RMSEA identity", fi.RMSEA, wantRMSEA, 1e-12)
+	assertWeightedNear(t, "SEM RMSEA identity", *fi.RMSEA, wantRMSEA, 1e-12)
 	// Well-fitting 3-factor dataset should have low SRMR and high CFI.
 	if fi.SRMR >= 0.10 {
 		t.Fatalf("expected low SRMR for clean 3-factor dataset, got %.6f", fi.SRMR)
 	}
-	if fi.CFI < 0.70 {
-		t.Fatalf("expected reasonable CFI for clean 3-factor dataset, got %.6f", fi.CFI)
+	if *fi.CFI < 0.70 {
+		t.Fatalf("expected reasonable CFI for clean 3-factor dataset, got %.6f", *fi.CFI)
 	}
 	t.Logf("SEM fitIndices: chi2=%.6f df=%d cfi=%.6f tli=%.6f rmsea=%.6f srmr=%.6f",
-		fi.ChiSquare, fi.DF, fi.CFI, fi.TLI, fi.RMSEA, fi.SRMR)
+		fi.ChiSquare, fi.DF, *fi.CFI, *fi.TLI, *fi.RMSEA, fi.SRMR)
 
 	// Two-exogenous model (X->Y, M->Y) includes 1 free exogenous covariance: freeParams=2*9+2+1=21, df=24.
 	twoExogReport, err := Analyze(strings.NewReader(weightedSEMTestCSV), Options{
@@ -242,7 +245,7 @@ func TestSEMPathModelMatchNumPyAndValidation(t *testing.T) {
 		t.Fatalf("expected fitIndices for two-exogenous SEM model")
 	}
 	fi2 := twoExogReport.SEM.Result.FitIndices
-	if fi2.DF != 24 || fi2.SRMR >= 0.10 || fi2.CFI < 0 || fi2.CFI > 1 {
+	if fi2.DF != 24 || fi2.SRMR >= 0.10 || fi2.CFI == nil || *fi2.CFI < 0 || *fi2.CFI > 1 {
 		t.Fatalf("unexpected two-exogenous SEM fitIndices: %+v", fi2)
 	}
 

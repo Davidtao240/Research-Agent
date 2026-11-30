@@ -32,6 +32,10 @@ function fmtNum(value: number) {
   return numberFormat.format(value)
 }
 
+function fmtFitIndex(value: number | undefined, unavailableReason: string) {
+  return value === undefined ? `不可用（${unavailableReason}）` : fmtNum(value)
+}
+
 function fmtPct(ratio: number) {
   return `${percentFormat.format(ratio * 100)}%`
 }
@@ -42,7 +46,8 @@ const unavailableLabels: Record<string, string> = {
   CONSTANT_COLUMN: '所选字段中存在无变异的常量列，无法计算相关矩阵。',
   SINGULAR_MATRIX: '相关矩阵不可逆（存在完全共线性或奇异），无法计算 KMO 与 Bartlett 检验。',
   SINGULAR_COVARIANCE_MATRIX: '观测变量协方差矩阵奇异或非正定（存在完全共线性），无法执行极大似然估计。',
-  MODEL_NOT_IDENTIFIED: '模型不可识别（自由度不足 df < 0、存在单指标潜变量或局部弱识别），请补充观测题项或调整路径结构。',
+  MODEL_NOT_IDENTIFIED: '按当前模型设定无法识别参数，请补充观测题项或调整路径结构。',
+  LOCAL_IDENTIFICATION_FAILED: '拟合点的 Fisher 信息矩阵秩不足或接近奇异，无法可靠识别参数，因此不报告估计或拟合指标。',
   NON_CONVERGENT: '极大似然优化未收敛，请检查样本量、量表共线性或模型设定。',
   INVALID_LEVEL_COUNT: '每个分类属性须包含 2 至 8 个水平，且水平名称不超过 128 个 UTF-8 字节。',
   COLLINEAR_DESIGN: '属性水平组合存在完全共线性，无法估计各水平效用。',
@@ -507,9 +512,9 @@ function CFAView({ columns, result, busy, onCalculate }: {
               ? `${fmtNum(result.result.fitIndices.chiSquare / result.result.fitIndices.df)}（χ²=${fmtNum(result.result.fitIndices.chiSquare)}，df=${result.result.fitIndices.df}${result.result.fitIndices.pValue !== undefined ? `，p=${fmtNum(result.result.fitIndices.pValue)}` : ''}）`
               : `饱和模型（df=0，χ²=${fmtNum(result.result.fitIndices.chiSquare)}）`}
           </dd></div>
-          <div><dt>CFI</dt><dd>{fmtNum(result.result.fitIndices.cfi)}</dd></div>
-          <div><dt>TLI</dt><dd>{fmtNum(result.result.fitIndices.tli)}</dd></div>
-          <div><dt>RMSEA</dt><dd>{fmtNum(result.result.fitIndices.rmsea)}</dd></div>
+          <div><dt>CFI</dt><dd>{fmtFitIndex(result.result.fitIndices.cfi, result.result.fitIndices.df === 0 ? 'df=0' : '比较基线缺乏可用差异')}</dd></div>
+          <div><dt>TLI</dt><dd>{fmtFitIndex(result.result.fitIndices.tli, result.result.fitIndices.df === 0 ? 'df=0' : '独立模型的 χ² 与 df 差值过小或非正')}</dd></div>
+          <div><dt>RMSEA</dt><dd>{fmtFitIndex(result.result.fitIndices.rmsea, 'df=0')}</dd></div>
           <div><dt>SRMR</dt><dd>{fmtNum(result.result.fitIndices.srmr)}</dd></div>
         </dl>}
         <p className="survey-note">
@@ -702,9 +707,9 @@ function SEMView({ columns, result, busy, onCalculate }: {
               ? `${fmtNum(result.result.fitIndices.chiSquare / result.result.fitIndices.df)}（χ²=${fmtNum(result.result.fitIndices.chiSquare)}，df=${result.result.fitIndices.df}${result.result.fitIndices.pValue !== undefined ? `，p=${fmtNum(result.result.fitIndices.pValue)}` : ''}）`
               : `饱和模型（df=0，χ²=${fmtNum(result.result.fitIndices.chiSquare)}）`}
           </dd></div>
-          <div><dt>CFI</dt><dd>{fmtNum(result.result.fitIndices.cfi)}</dd></div>
-          <div><dt>TLI</dt><dd>{fmtNum(result.result.fitIndices.tli)}</dd></div>
-          <div><dt>RMSEA</dt><dd>{fmtNum(result.result.fitIndices.rmsea)}</dd></div>
+          <div><dt>CFI</dt><dd>{fmtFitIndex(result.result.fitIndices.cfi, result.result.fitIndices.df === 0 ? 'df=0' : '比较基线缺乏可用差异')}</dd></div>
+          <div><dt>TLI</dt><dd>{fmtFitIndex(result.result.fitIndices.tli, result.result.fitIndices.df === 0 ? 'df=0' : '独立模型的 χ² 与 df 差值过小或非正')}</dd></div>
+          <div><dt>RMSEA</dt><dd>{fmtFitIndex(result.result.fitIndices.rmsea, 'df=0')}</dd></div>
           <div><dt>SRMR</dt><dd>{fmtNum(result.result.fitIndices.srmr)}</dd></div>
         </dl>}
         <div className="survey-cross-tab-table" role="region" aria-label="SEM 结构路径系数表" tabIndex={0}>

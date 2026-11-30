@@ -301,9 +301,9 @@ export interface SurveySEMFitIndices {
   chiSquare: number
   df: number
   pValue?: number
-  cfi: number
-  tli: number
-  rmsea: number
+  cfi?: number
+  tli?: number
+  rmsea?: number
   srmr: number
 }
 
@@ -933,8 +933,9 @@ function isSEMFitIndices(value: unknown): value is SurveySEMFitIndices {
   return !!f && isFiniteNumber(f.chiSquare) && f.chiSquare >= 0
     && isCount(f.df)
     && (f.pValue === undefined || isFiniteNumber(f.pValue))
-    && isFiniteNumber(f.cfi) && isFiniteNumber(f.tli)
-    && isFiniteNumber(f.rmsea) && f.rmsea >= 0
+    && (f.cfi === undefined || isFiniteNumber(f.cfi))
+    && (f.tli === undefined || isFiniteNumber(f.tli))
+    && (f.rmsea === undefined || (isFiniteNumber(f.rmsea) && f.rmsea >= 0))
     && isFiniteNumber(f.srmr) && f.srmr >= 0
 }
 

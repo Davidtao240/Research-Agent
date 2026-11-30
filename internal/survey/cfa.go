@@ -141,20 +141,13 @@ func (a *cfaAccumulator) finish() *CFA {
 	result := &a.CFA
 	if a.Estimator == CFAEstimatorMLLatent {
 		mlOut := estimateLatentML(a.Constructs, a.constructSlices, nil, nil, a.rows, false)
-		if mlOut.unavailable != "" {
-			result.UnavailableReason = mlOut.unavailable
-			if mlOut.iterations > 0 {
-				conv := mlOut.converged
-				result.Converged = &conv
-				result.Iterations = mlOut.iterations
-			}
-			result.Warnings = mlOut.warnings
-			return result
-		}
-		conv := mlOut.converged
-		result.Converged = &conv
+		result.Converged = mlOut.converged
 		result.Iterations = mlOut.iterations
 		result.Warnings = mlOut.warnings
+		if mlOut.unavailable != "" {
+			result.UnavailableReason = mlOut.unavailable
+			return result
+		}
 		result.Result = mlOut.cfaResult
 		return result
 	}
