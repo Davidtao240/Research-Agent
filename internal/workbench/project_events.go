@@ -33,6 +33,7 @@ const (
 	projectEventWorkflowCheckpoint = "workflow.checkpoint"
 	projectEventReviewUpdated      = "review.updated"
 	projectEventScriptUpdated      = "script.updated"
+	projectEventProjectLaunch      = "project.launch"
 
 	defaultProjectEventLimit = 50
 	maxProjectEventLimit     = 200

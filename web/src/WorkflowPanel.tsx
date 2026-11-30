@@ -221,14 +221,13 @@ function ManuscriptHandoff({ projectId, runId, artifactId, onSaved }: {
   </div>
 }
 
-export function WorkflowPanel({ projectId, templateId, onManuscriptSaved, refreshVersion = 0, autoStart = false,
+export function WorkflowPanel({ projectId, templateId, onManuscriptSaved, refreshVersion = 0,
   initialContestId, workflowRunLink, acceptanceDraft, onClearAcceptanceDraft, bundleSelection }: {
   projectId: string
   templateId: Exclude<TemplateId, 'freeform' | 'automatic_review' | 'interactive_survey' | 'engineering_project'>
   bundleSelection: BundleSelection
   onManuscriptSaved: (path: string) => void
   refreshVersion?: number
-  autoStart?: boolean
   initialContestId?: string
   workflowRunLink?: WorkflowRunLink
   acceptanceDraft?: { file: FileRecord; openId: number }
@@ -304,7 +303,6 @@ export function WorkflowPanel({ projectId, templateId, onManuscriptSaved, refres
   const [customStepOrder, setCustomStepOrder] = useState<string[]>([])
   const [maxStepRetriesText, setMaxStepRetriesText] = useState('2')
   const [throughStep, setThroughStep] = useState('')
-  const autoStartedRef = useRef(false)
   const [refreshing, setRefreshing] = useState(true)
   const [reload, setReload] = useState(0)
   const [readError, setReadError] = useState('')
@@ -448,20 +446,6 @@ export function WorkflowPanel({ projectId, templateId, onManuscriptSaved, refres
   }, [projectId, reload, refreshVersion])
 
   useEffect(() => () => submission.current?.abort(), [])
-
-  const triggerAutoStart = useEffectEvent(() => {
-    void submit('start')
-  })
-
-  useEffect(() => {
-    if (!autoStart || autoStartedRef.current || refreshing || !snapshot || snapshot.run !== null || pending !== null) return
-    autoStartedRef.current = true
-    if (!snapshot.modelConfigured) {
-      setFeedback('项目已创建。请先配置研究模型后再启动工作流。')
-      return
-    }
-    triggerAutoStart()
-  }, [autoStart, refreshing, snapshot, pending])
 
   function refresh() {
     setRefreshing(true)

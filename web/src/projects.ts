@@ -83,11 +83,23 @@ export interface ProjectPage {
   nextCursor?: string
 }
 
+export interface CreateProjectWorkflowOptions {
+  checkpoints?: boolean
+  throughStep?: string
+  contestId?: string
+  skippedSteps?: string[]
+  stepOrder?: string[]
+  maxStepRetries?: number
+  modelId?: string
+  stepModelIds?: Record<string, string>
+}
+
 export interface CreateProject {
   requestId: string
   title: string
   templateId: TemplateId
   startMode?: ProjectStartMode
+  workflowOptions?: CreateProjectWorkflowOptions
 }
 
 export interface ProjectFilters {

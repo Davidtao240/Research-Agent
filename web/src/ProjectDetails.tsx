@@ -481,7 +481,6 @@ export function ProjectDetails({
                 projectId={project.projectId}
                 templateId={templateId}
                 refreshVersion={workflowRefresh}
-                autoStart={launch?.startMode === 'start_workflow'}
                 initialContestId={launch?.contestId}
                 workflowRunLink={workflowRunLink}
                 acceptanceDraft={acceptanceDraft}
