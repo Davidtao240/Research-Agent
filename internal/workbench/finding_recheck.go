@@ -124,6 +124,8 @@ func writeFindingRecheckError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "REQUEST_ID_CONFLICT", "该请求编号已用于其他操作。")
 	case errors.Is(err, errModelUnavailable):
 		writeError(w, http.StatusServiceUnavailable, "MODEL_UNAVAILABLE", "请先配置模型。")
+	case errors.Is(err, errModelRunBudgetExceeded):
+		writeError(w, http.StatusTooManyRequests, "MODEL_RUN_BUDGET_EXCEEDED", "该项目已达到单项目模型调用次数上限。请在项目管理中调高上限后继续。")
 	default:
 		writeStoreError(w, "finding recheck", err)
 	}
@@ -203,6 +205,9 @@ func (s *Store) queueFindingRecheck(ctx context.Context, projectID, versionID, e
 	if created {
 		if !modelReady {
 			return FindingRecheck{}, false, errModelUnavailable
+		}
+		if err := checkProjectModelRunBudget(ctx, tx, projectID); err != nil {
+			return FindingRecheck{}, false, err
 		}
 		applied, err := lookupWorkspaceVersion(ctx, tx, projectID, edit.AppliedVersionID)
 		if err != nil {

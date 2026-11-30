@@ -101,6 +101,8 @@ func writeSelectionEditError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "REQUEST_ID_CONFLICT", "该请求编号已关联另一处修改建议。")
 	case errors.Is(err, errModelUnavailable):
 		writeError(w, http.StatusServiceUnavailable, "MODEL_UNAVAILABLE", "请先配置模型。")
+	case errors.Is(err, errModelRunBudgetExceeded):
+		writeError(w, http.StatusTooManyRequests, "MODEL_RUN_BUDGET_EXCEEDED", "该项目已达到单项目模型调用次数上限。请在项目管理中调高上限后继续。")
 	default:
 		writeWorkspaceError(w, "selection edit", err)
 	}

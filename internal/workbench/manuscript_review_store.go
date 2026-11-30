@@ -93,6 +93,9 @@ func (s *Store) startManuscriptReview(ctx context.Context, projectID string, fil
 	if model.Model == "" {
 		return manuscriptReview{}, false, errModelUnavailable
 	}
+	if err := checkProjectModelRunBudget(ctx, tx, projectID); err != nil {
+		return manuscriptReview{}, false, err
+	}
 	review, err = scanManuscriptReview(tx.QueryRowContext(ctx, `INSERT INTO tasks
 		(project_id, task_id, instruction, status, created_at, queued_seq, review_version_id, model_name, reasoning_effort, model_connection)
 		VALUES (?, ?, ?, 'QUEUED', ?, `+nextTaskQueuePosition+`, ?, ?, ?, ?) RETURNING `+manuscriptReviewColumns+`, markdown, review_findings`,
@@ -134,6 +137,9 @@ func (s *Store) retryManuscriptReview(ctx context.Context, projectID string, fil
 		return manuscriptReview{}, false, errManuscriptReviewState
 	}
 	if err := review.checkReviewRetry(model); err != nil {
+		return manuscriptReview{}, false, err
+	}
+	if err := checkProjectModelRunBudget(ctx, tx, projectID); err != nil {
 		return manuscriptReview{}, false, err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO task_requests (project_id, task_id, request_id, action, expected_revision)

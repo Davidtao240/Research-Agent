@@ -214,8 +214,15 @@ export interface BatchRestorePreviewItem {
 }
 
 export interface BatchRestoreResult {
+  requestId?: string
+  restoreId?: string
+  targetTimestamp?: string
+  rollbackOf?: string
   beforeSnapshots: FileRecord[]
   restoredFiles: FileRecord[]
+  skippedFiles?: FileRecord[]
+  createdAt?: string
+  rolledBack?: boolean
 }
 
 function isBatchRestorePreviewItem(value: unknown): value is BatchRestorePreviewItem {
@@ -237,6 +244,11 @@ function isBatchRestoreResult(value: unknown): value is BatchRestoreResult {
     && Array.isArray(res.restoredFiles) && res.restoredFiles.every(isFileRecord)
 }
 
+function isBatchRestoreReceiptsResponse(value: unknown): value is { items: BatchRestoreResult[] } {
+  const res = value as { items?: unknown } | null
+  return !!res && Array.isArray(res.items) && res.items.every(isBatchRestoreResult)
+}
+
 export async function previewBatchRestore(
   projectId: string,
   items: ReadonlyArray<{ path: string; targetVersionId: string }>,
@@ -252,13 +264,23 @@ export async function previewBatchRestore(
 
 export async function executeBatchRestore(
   projectId: string,
-  items: ReadonlyArray<{ path: string; targetVersionId: string; expectedCurrentSha256: string }>,
+  items: ReadonlyArray<{ path: string; targetVersionId: string; expectedCurrentSha256: string; expectedCurrentVersionId?: string }>,
   signal: AbortSignal,
+  options?: { requestId?: string; rollbackOf?: string },
 ) {
+  const requestId = options?.requestId ?? crypto.randomUUID()
   return request(`${projectPath(projectId)}/workspace/restore-batch`, isBatchRestoreResult, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ items }),
+    headers: { 'Content-Type': 'application/json', 'X-Request-Id': requestId },
+    body: JSON.stringify({
+      requestId,
+      ...(options?.rollbackOf ? { rollbackOf: options.rollbackOf } : {}),
+      items,
+    }),
     signal,
   })
+}
+
+export async function listBatchRestoreReceipts(projectId: string, signal: AbortSignal) {
+  return request(`${projectPath(projectId)}/files/batch-restore/receipts`, isBatchRestoreReceiptsResponse, { signal })
 }

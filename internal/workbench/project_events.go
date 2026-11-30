@@ -32,9 +32,10 @@ const (
 	projectEventTaskUpdated        = "task.updated"
 	projectEventWorkflowStep       = "workflow.step"
 	projectEventWorkflowCheckpoint = "workflow.checkpoint"
-	projectEventReviewUpdated      = "review.updated"
-	projectEventScriptUpdated      = "script.updated"
-	projectEventProjectLaunch      = "project.launch"
+	projectEventReviewUpdated         = "review.updated"
+	projectEventScriptUpdated         = "script.updated"
+	projectEventProjectLaunch         = "project.launch"
+	projectEventWorkspaceBatchRestore = "workspace.batch_restore"
 
 	defaultProjectEventLimit = 50
 	maxProjectEventLimit     = 200

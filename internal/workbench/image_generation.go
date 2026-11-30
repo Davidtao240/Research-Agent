@@ -270,6 +270,9 @@ func (s *Store) queueImageGeneration(ctx context.Context, projectID string, inpu
 	if role.Model == "" {
 		return nil, false, errModelUnavailable
 	}
+	if err := checkProjectModelRunBudget(ctx, tx, projectID); err != nil {
+		return nil, false, err
+	}
 	generation := &imageGeneration{GenerationID: rand.Text(), SourceGenerationID: input.SourceGenerationID,
 		Status: taskQueued, Prompt: input.Prompt, Size: input.Size, Quality: role.quality,
 		Model: role.Model, CreatedAt: time.Now().UTC().Format(createdAtLayout)}

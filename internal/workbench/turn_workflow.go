@@ -214,6 +214,8 @@ func dispatchTurnWorkflow(ctx context.Context, tx *sql.Tx, turnID string, record
 		record.Message = "工作流已有更新，请根据当前步骤重新提出建议。"
 	case errors.Is(err, errWorkflowModelConnection):
 		record.Message = err.Error()
+	case errors.Is(err, errModelRunBudgetExceeded):
+		record.Message = "该项目已达到单项目模型调用次数上限，请在项目管理中调高上限后确认运行。"
 	default:
 		return queued, err
 	}
