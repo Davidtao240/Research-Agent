@@ -713,7 +713,7 @@ func finishWorkflowStep(ctx context.Context, tx *sql.Tx, projectID string, task 
 			switch {
 			case checkpoints && key == topicWorkflow && step == topicShortlistStep:
 				status = workflowWaitingTopic
-			case step == end:
+			case end >= 0 && nextStep > end:
 				status = workflowRangeCompleted
 			case mode == turnModeConfirmAll || (checkpoints && stages[step].checkpoint):
 				status = workflowWaiting
