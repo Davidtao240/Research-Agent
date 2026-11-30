@@ -153,7 +153,7 @@ func (s *Store) registerProjectArchiveAndDelete(mux *http.ServeMux) {
 }
 
 func countProjectActiveTasks(ctx context.Context, db workspaceQuery, projectID string) (int, error) {
-	var taskActive, turnActive, workflowActive, scriptActive int
+	var taskActive, turnActive, workflowActive, scriptActive, remoteActive int
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks
 		WHERE project_id = ? AND status IN ('QUEUED', 'RUNNING', 'CANCELLING')`, projectID).Scan(&taskActive); err != nil {
 		return 0, err
@@ -172,7 +172,11 @@ func countProjectActiveTasks(ctx context.Context, db workspaceQuery, projectID s
 		WHERE project_id = ? AND status IN ('QUEUED', 'RUNNING', 'CANCELLING')`, projectID).Scan(&scriptActive); err != nil {
 		return 0, err
 	}
-	return taskActive + turnActive + workflowActive + scriptActive, nil
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM remote_comparisons
+		WHERE project_id = ? AND status IN ('PENDING', 'RUNNING', 'CANCELLING')`, projectID).Scan(&remoteActive); err != nil {
+		return 0, err
+	}
+	return taskActive + turnActive + workflowActive + scriptActive + remoteActive, nil
 }
 
 func (s *Store) projectDeletePreview(ctx context.Context, projectID string) (ProjectDeletePreview, error) {

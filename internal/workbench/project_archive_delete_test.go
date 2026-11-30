@@ -461,3 +461,90 @@ func TestProjectMemorySummaryAndEvidenceChain(t *testing.T) {
 	_ = sha256.Sum256
 	_ = hex.EncodeToString
 }
+
+func TestProjectDeleteBlockedByActiveRemoteComparison(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	handler := NewHandler(store, nil, HandlerConfig{})
+	ctx := context.Background()
+
+	proj, _, err := store.createProject(ctx, createProjectInput{
+		RequestID:  "del-remote-1",
+		Title:      "远程复算删除保护验证",
+		TemplateID: "experiment",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(createdAtLayout)
+	// Parent local comparison task is already SUCCEEDED while the remote job is still active.
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO tasks (project_id, task_id, instruction, revision, status, created_at, kind, inputs_json, result_json)
+		VALUES (?, 'task-remote-1', 'compare', 1, 'SUCCEEDED', ?, 'experiment-comparison', '[]', '{}')`, proj.ProjectID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO remote_comparisons
+		(project_id, task_id, job_id, node_digest, input_sha256, status, started_at)
+		VALUES (?, 'task-remote-1', 'job-active-1', ?, ?, 'PENDING', ?)`,
+		proj.ProjectID, strings.Repeat("a", 64), strings.Repeat("b", 64), now); err != nil {
+		t.Fatal(err)
+	}
+
+	doPreview := func() ProjectDeletePreview {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+projectsPath+"/"+proj.ProjectID+"/delete-preview", nil)
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		if res.Code != http.StatusOK {
+			t.Fatalf("delete-preview failed: %d %s", res.Code, res.Body)
+		}
+		var p ProjectDeletePreview
+		if err := json.Unmarshal(res.Body.Bytes(), &p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	doDelete := func() *httptest.ResponseRecorder {
+		body := fmt.Sprintf(`{"expectedRevision":%d,"confirmTitle":%q}`, proj.Revision, proj.Title)
+		req := httptest.NewRequest(http.MethodDelete, "http://127.0.0.1"+projectsPath+"/"+proj.ProjectID, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		return res
+	}
+
+	// All non-terminal remote states must block delete and preserve the remote receipt.
+	for _, status := range []string{"PENDING", "RUNNING", "CANCELLING"} {
+		if _, err := store.db.ExecContext(ctx, `UPDATE remote_comparisons SET status = ? WHERE project_id = ? AND task_id = 'task-remote-1'`,
+			status, proj.ProjectID); err != nil {
+			t.Fatal(err)
+		}
+		preview := doPreview()
+		if preview.CanDelete || preview.ActiveTaskCount != 1 {
+			t.Fatalf("remote status %s: expected canDelete=false activeTaskCount=1, got %+v", status, preview)
+		}
+		delRes := doDelete()
+		if delRes.Code != http.StatusConflict || !strings.Contains(delRes.Body.String(), "PROJECT_BUSY") {
+			t.Fatalf("remote status %s: expected 409 PROJECT_BUSY, got %d %s", status, delRes.Code, delRes.Body)
+		}
+		job, err := readRemoteComparison(ctx, store.db, proj.ProjectID, "task-remote-1")
+		if err != nil || job.JobID != "job-active-1" || job.Status != status {
+			t.Fatalf("remote status %s: receipt must remain intact after blocked delete: err=%v job=%+v", status, err, job)
+		}
+	}
+
+	// Once remote node confirms terminal state, preview allows delete and DELETE succeeds.
+	if _, err := store.db.ExecContext(ctx, `UPDATE remote_comparisons SET status = 'CANCELLED', finished_at = ? WHERE project_id = ? AND task_id = 'task-remote-1'`,
+		now, proj.ProjectID); err != nil {
+		t.Fatal(err)
+	}
+	preview := doPreview()
+	if !preview.CanDelete || preview.ActiveTaskCount != 0 {
+		t.Fatalf("terminal remote job should allow delete, got %+v", preview)
+	}
+	delRes := doDelete()
+	if delRes.Code != http.StatusOK || !strings.Contains(delRes.Body.String(), `"deleted":true`) {
+		t.Fatalf("expected 200 deleted:true after remote job reached terminal state, got %d %s", delRes.Code, delRes.Body)
+	}
+}
