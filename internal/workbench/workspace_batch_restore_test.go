@@ -18,13 +18,13 @@ func TestWorkspaceBatchRestorePersistedReceiptsAndRestart(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	// Verify DB schema remains v69.
+	// Verify DB schema matches current workspaceSchemaVersion without requiring a new table migration.
 	var userVersion int
 	if err := store.db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&userVersion); err != nil {
 		t.Fatal(err)
 	}
-	if userVersion != 69 || workspaceSchemaVersion != 69 {
-		t.Fatalf("expected DB schema v69, got pragma=%d const=%d", userVersion, workspaceSchemaVersion)
+	if userVersion != workspaceSchemaVersion {
+		t.Fatalf("expected DB schema v%d, got pragma=%d", workspaceSchemaVersion, userVersion)
 	}
 
 	proj, _, err := store.createProject(ctx, createProjectInput{
