@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react'
-import { errorMessage } from './projects'
-import { executeBatchRestore, listBatchRestoreReceipts, listFiles, listVersions, previewBatchRestore } from './workspace'
+import { errorMessage, ProjectApiError } from './projects'
+import { executeBatchRestore, listBatchRestoreReceipts, listFiles, listVersions, previewBatchRestore, rollbackBatchRestore } from './workspace'
 import type { BatchRestorePreviewItem, BatchRestoreResult, FileRecord } from './workspace'
 
 const versionDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium' })
@@ -27,8 +27,24 @@ export function WorkspaceBatchRestore({ projectId, onRestored }: {
   const [busy, setBusy] = useState<'preview' | 'restore' | 'rollback' | null>(null)
   const [error, setError] = useState('')
   const activeReq = useRef<AbortController | null>(null)
+  const pendingRequestIds = useRef(new Map<string, string>())
 
   useEffect(() => () => activeReq.current?.abort(), [])
+
+  async function submitMutation(key: string, submit: (requestId: string) => Promise<BatchRestoreResult>) {
+    const requestId = pendingRequestIds.current.get(key) ?? crypto.randomUUID()
+    pendingRequestIds.current.set(key, requestId)
+    try {
+      const result = await submit(requestId)
+      pendingRequestIds.current.delete(key)
+      return result
+    } catch (cause) {
+      if (cause instanceof ProjectApiError && cause.status >= 400 && cause.status < 500) {
+        pendingRequestIds.current.delete(key)
+      }
+      throw cause
+    }
+  }
 
   useEffect(() => {
     if (!open) return
@@ -101,16 +117,14 @@ export function WorkspaceBatchRestore({ projectId, onRestored }: {
     setError('')
     try {
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)])
-      const result = await executeBatchRestore(
-        projectId,
-        preview.map((item) => ({
-          path: item.path,
-          targetVersionId: item.targetVersionId,
-          expectedCurrentSha256: item.currentSha256,
-          expectedCurrentVersionId: item.currentVersionId,
-        })),
-        signal,
-      )
+      const items = preview.map((item) => ({
+        path: item.path,
+        targetVersionId: item.targetVersionId,
+        expectedCurrentSha256: item.currentSha256,
+        expectedCurrentVersionId: item.currentVersionId,
+      }))
+      const key = JSON.stringify([projectId, 'restore', items])
+      const result = await submitMutation(key, (requestId) => executeBatchRestore(projectId, items, signal, { requestId }))
       if (!controller.signal.aborted) {
         setReceipt(result)
         setPreview([])
@@ -126,30 +140,16 @@ export function WorkspaceBatchRestore({ projectId, onRestored }: {
   }
 
   async function rollbackToBeforeSnapshots(targetReceipt: BatchRestoreResult | null = receipt) {
-    if (!targetReceipt || !targetReceipt.beforeSnapshots.length || busy) return
+    const rollbackOf = targetReceipt?.requestId || targetReceipt?.restoreId
+    if (!rollbackOf || !targetReceipt?.beforeSnapshots.length || targetReceipt.rolledBack || busy) return
     const controller = new AbortController()
     activeReq.current = controller
     setBusy('rollback')
     setError('')
     try {
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)])
-      const restoredByPath = new Map(targetReceipt.restoredFiles.map((file) => [file.path, file]))
-      const items = targetReceipt.beforeSnapshots
-        .map((snap) => {
-          const current = restoredByPath.get(snap.path)
-          return current ? {
-            path: snap.path,
-            targetVersionId: snap.versionId,
-            expectedCurrentSha256: current.sha256,
-          } : null
-        })
-        .filter((item): item is NonNullable<typeof item> => item !== null)
-      const rolledBack = await executeBatchRestore(
-        projectId,
-        items,
-        signal,
-        targetReceipt.requestId ? { rollbackOf: targetReceipt.requestId } : undefined,
-      )
+      const key = JSON.stringify([projectId, 'rollback', rollbackOf])
+      const rolledBack = await submitMutation(key, (requestId) => rollbackBatchRestore(projectId, rollbackOf, signal, requestId))
       if (!controller.signal.aborted) {
         setReceipt(rolledBack)
         setReloadTick((v) => v + 1)

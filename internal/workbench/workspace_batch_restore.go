@@ -15,7 +15,11 @@ import (
 
 const workspaceBatchRestoreLimit = 24
 
-var errBatchRestorePathMismatch = errors.New("target version does not belong to the requested path")
+var (
+	errBatchRestorePathMismatch = errors.New("target version does not belong to the requested path")
+	errBatchRollbackScope       = errors.New("rollback scope does not match the original receipt")
+	errBatchAlreadyRolledBack   = errors.New("batch restore receipt has already been rolled back")
+)
 
 type workspaceRestorePreviewInputItem struct {
 	Path            string `json:"path"`
@@ -105,15 +109,60 @@ func normalizeBatchRestoreItems(items []workspaceRestoreBatchInputItem) []worksp
 	return normalized
 }
 
-func batchRestoreScopeMatches(saved workspaceRestoreBatchResult, input workspaceRestoreBatchInput, normalized []workspaceRestoreBatchInputItem) bool {
-	targetTS := strings.TrimSpace(input.TargetTimestamp)
-	if targetTS == "" {
-		targetTS = strings.TrimSpace(input.ExpectedTarget)
+func batchRestoreTargetTimestamp(input workspaceRestoreBatchInput) string {
+	if targetTS := strings.TrimSpace(input.TargetTimestamp); targetTS != "" {
+		return targetTS
 	}
-	if saved.TargetTimestamp != targetTS || saved.RollbackOf != strings.TrimSpace(input.RollbackOf) {
+	return strings.TrimSpace(input.ExpectedTarget)
+}
+
+func rollbackScopeFromReceipt(receipt workspaceRestoreBatchResult) ([]workspaceRestoreBatchInputItem, error) {
+	if len(receipt.BeforeSnapshots) == 0 || len(receipt.BeforeSnapshots) > workspaceBatchRestoreLimit ||
+		len(receipt.BeforeSnapshots) != len(receipt.RestoredFiles) {
+		return nil, errBatchRollbackScope
+	}
+	restoredByPath := make(map[string]WorkspaceFile, len(receipt.RestoredFiles))
+	for _, file := range receipt.RestoredFiles {
+		restoredByPath[file.Path] = file
+	}
+	scope := make([]workspaceRestoreBatchInputItem, 0, len(receipt.BeforeSnapshots))
+	for _, before := range receipt.BeforeSnapshots {
+		restored, ok := restoredByPath[before.Path]
+		if !ok || before.VersionID == "" || restored.VersionID == "" || restored.SHA256 == "" {
+			return nil, errBatchRollbackScope
+		}
+		delete(restoredByPath, before.Path)
+		scope = append(scope, workspaceRestoreBatchInputItem{
+			Path:                     before.Path,
+			TargetVersionID:          before.VersionID,
+			ExpectedCurrentSHA256:    restored.SHA256,
+			ExpectedCurrentVersionID: restored.VersionID,
+		})
+	}
+	return scope, nil
+}
+
+// Older callers send the inverse items explicitly. They may omit the version ID,
+// but their paths, targets and digests must match the receipt-derived scope.
+func rollbackScopeMatches(requested, derived []workspaceRestoreBatchInputItem) bool {
+	if len(requested) != len(derived) {
 		return false
 	}
-	return slices.Equal(saved.Scope, normalized)
+	byPath := make(map[string]workspaceRestoreBatchInputItem, len(derived))
+	for _, item := range derived {
+		byPath[item.Path] = item
+	}
+	for _, item := range requested {
+		want, ok := byPath[item.Path]
+		if item.ExpectedCurrentVersionID == "" {
+			item.ExpectedCurrentVersionID = want.ExpectedCurrentVersionID
+		}
+		if !ok || item != want {
+			return false
+		}
+		delete(byPath, item.Path)
+	}
+	return true
 }
 
 func (s *Store) previewWorkspaceBatchRestore(ctx context.Context, projectID string, items []workspaceRestorePreviewInputItem) ([]workspaceRestorePreviewItem, error) {
@@ -155,11 +204,12 @@ func (s *Store) previewWorkspaceBatchRestore(ctx context.Context, projectID stri
 	return results, nil
 }
 
-func readBatchRestoreReceiptInTx(ctx context.Context, db projectBudgetQuery, projectID, requestID string) (workspaceRestoreBatchResult, bool, error) {
+func readBatchRestoreReceiptInTx(ctx context.Context, tx *sql.Tx, projectID, id string, allowRestoreID bool) (workspaceRestoreBatchResult, bool, error) {
 	var payload string
-	err := db.QueryRowContext(ctx, `SELECT payload_json FROM project_events
-		WHERE project_id = ? AND kind = ? AND entity_id = ?
-		ORDER BY seq ASC LIMIT 1`, projectID, projectEventWorkspaceBatchRestore, requestID).Scan(&payload)
+	err := tx.QueryRowContext(ctx, `SELECT payload_json FROM project_events
+		WHERE project_id = ? AND kind = ?
+		AND (entity_id = ? OR (? AND json_extract(payload_json, '$.restoreId') = ?))
+		ORDER BY (entity_id = ?) DESC, seq ASC LIMIT 1`, projectID, projectEventWorkspaceBatchRestore, id, allowRestoreID, id, id).Scan(&payload)
 	if errors.Is(err, sql.ErrNoRows) {
 		return workspaceRestoreBatchResult{}, false, nil
 	}
@@ -242,40 +292,73 @@ func (s *Store) executeWorkspaceBatchRestore(ctx context.Context, projectID stri
 
 	normalized := normalizeBatchRestoreItems(input.Items)
 	requestID := strings.TrimSpace(input.RequestID)
+	rollbackOf := strings.TrimSpace(input.RollbackOf)
+	targetTS := batchRestoreTargetTimestamp(input)
+	var existing workspaceRestoreBatchResult
+	var replay bool
 	if requestID != "" {
-		existing, found, err := readBatchRestoreReceiptInTx(ctx, tx, projectID, requestID)
+		existing, replay, err = readBatchRestoreReceiptInTx(ctx, tx, projectID, requestID, false)
 		if err != nil {
 			return workspaceRestoreBatchResult{}, err
 		}
-		if found {
-			if !batchRestoreScopeMatches(existing, input, normalized) {
-				return workspaceRestoreBatchResult{}, errRequestConflict
-			}
-			// Check whether this receipt has since been rolled back.
-			var rolledBack bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
-				SELECT 1 FROM project_events
-				WHERE project_id = ? AND kind = ?
-				AND (json_extract(payload_json, '$.rollbackOf') = ? OR json_extract(payload_json, '$.rollbackOf') = ?)
-			)`, projectID, projectEventWorkspaceBatchRestore, existing.RequestID, existing.RestoreID).Scan(&rolledBack); err == nil {
-				existing.RolledBack = rolledBack
-			}
-			return existing, nil
+		if replay && (existing.TargetTimestamp != targetTS || (existing.RollbackOf == "") != (rollbackOf == "")) {
+			return workspaceRestoreBatchResult{}, errRequestConflict
 		}
 	} else {
 		requestID = rand.Text()
 	}
 
-	targetTS := strings.TrimSpace(input.TargetTimestamp)
-	if targetTS == "" {
-		targetTS = strings.TrimSpace(input.ExpectedTarget)
+	if rollbackOf == "" {
+		if replay {
+			if !slices.Equal(existing.Scope, normalized) {
+				return workspaceRestoreBatchResult{}, errRequestConflict
+			}
+			return existing, nil
+		}
+	} else {
+		original, found, err := readBatchRestoreReceiptInTx(ctx, tx, projectID, rollbackOf, true)
+		if err != nil {
+			return workspaceRestoreBatchResult{}, err
+		}
+		if !found {
+			if replay {
+				return workspaceRestoreBatchResult{}, errRequestConflict
+			}
+			return workspaceRestoreBatchResult{}, sql.ErrNoRows
+		}
+		derived, err := rollbackScopeFromReceipt(original)
+		if err != nil {
+			return workspaceRestoreBatchResult{}, err
+		}
+		matches := len(normalized) == 0 || rollbackScopeMatches(normalized, derived)
+		if replay {
+			if !matches || (existing.RollbackOf != original.RequestID && existing.RollbackOf != original.RestoreID) ||
+				!rollbackScopeMatches(existing.Scope, derived) {
+				return workspaceRestoreBatchResult{}, errRequestConflict
+			}
+			return existing, nil
+		}
+		if !matches {
+			return workspaceRestoreBatchResult{}, errBatchRollbackScope
+		}
+		var rolledBack bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+			SELECT 1 FROM project_events WHERE project_id = ? AND kind = ?
+			AND json_extract(payload_json, '$.rollbackOf') IN (?, ?)
+		)`, projectID, projectEventWorkspaceBatchRestore, original.RequestID, original.RestoreID).Scan(&rolledBack); err != nil {
+			return workspaceRestoreBatchResult{}, err
+		}
+		if original.RolledBack || rolledBack {
+			return workspaceRestoreBatchResult{}, errBatchAlreadyRolledBack
+		}
+		rollbackOf, normalized = original.RequestID, derived
 	}
 	now := time.Now().UTC().Format(createdAtLayout)
 	result := workspaceRestoreBatchResult{
 		RequestID:       requestID,
 		RestoreID:       rand.Text(),
 		TargetTimestamp: targetTS,
-		RollbackOf:      strings.TrimSpace(input.RollbackOf),
+		RollbackOf:      rollbackOf,
 		Scope:           normalized,
 		BeforeSnapshots: make([]WorkspaceFile, 0, len(normalized)),
 		RestoredFiles:   make([]WorkspaceFile, 0, len(normalized)),
@@ -401,7 +484,7 @@ func (s *Store) handleWorkspaceRestoreBatch(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, "INVALID_INPUT", "请提供有效的待回滚回执编号。")
 		return
 	}
-	if len(input.Items) == 0 || len(input.Items) > workspaceBatchRestoreLimit {
+	if (input.RollbackOf == "" && len(input.Items) == 0) || len(input.Items) > workspaceBatchRestoreLimit {
 		writeError(w, http.StatusBadRequest, "INVALID_INPUT", "请选择 1 至 24 项需要批量恢复的文件版本。")
 		return
 	}
@@ -423,6 +506,10 @@ func (s *Store) handleWorkspaceRestoreBatch(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusConflict, "REQUEST_ID_CONFLICT", "该请求编号已用于不同的批量恢复范围。")
 	case errors.Is(err, errWorkspaceConflict):
 		writeError(w, http.StatusConflict, "VERSION_CONFLICT", "部分文件已有新版本，请重新预览影响后再执行整段恢复。")
+	case errors.Is(err, errBatchAlreadyRolledBack):
+		writeError(w, http.StatusConflict, "ALREADY_ROLLED_BACK", "该恢复回执已回滚。")
+	case errors.Is(err, errBatchRollbackScope):
+		writeError(w, http.StatusUnprocessableEntity, "INVALID_INPUT", "回滚范围与原恢复回执不匹配。")
 	case errors.Is(err, errBatchRestorePathMismatch):
 		writeError(w, http.StatusUnprocessableEntity, "INVALID_INPUT", "目标版本与指定文件路径不匹配。")
 	case errors.Is(err, errInvalidDiagram):

@@ -262,23 +262,39 @@ export async function previewBatchRestore(
   })
 }
 
-export async function executeBatchRestore(
+export interface BatchRestoreItem {
+  path: string
+  targetVersionId: string
+  expectedCurrentSha256: string
+  expectedCurrentVersionId?: string
+}
+
+function submitBatchRestore(
   projectId: string,
-  items: ReadonlyArray<{ path: string; targetVersionId: string; expectedCurrentSha256: string; expectedCurrentVersionId?: string }>,
+  payload: { items: readonly BatchRestoreItem[]; rollbackOf?: string } | { rollbackOf: string },
   signal: AbortSignal,
-  options?: { requestId?: string; rollbackOf?: string },
+  requestId: string,
 ) {
-  const requestId = options?.requestId ?? crypto.randomUUID()
   return request(`${projectPath(projectId)}/workspace/restore-batch`, isBatchRestoreResult, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Request-Id': requestId },
-    body: JSON.stringify({
-      requestId,
-      ...(options?.rollbackOf ? { rollbackOf: options.rollbackOf } : {}),
-      items,
-    }),
+    body: JSON.stringify({ requestId, ...payload }),
     signal,
   })
+}
+
+export async function executeBatchRestore(
+  projectId: string,
+  items: readonly BatchRestoreItem[],
+  signal: AbortSignal,
+  options?: { requestId?: string; rollbackOf?: string },
+) {
+  return submitBatchRestore(projectId, { items, rollbackOf: options?.rollbackOf || undefined }, signal,
+    options?.requestId ?? crypto.randomUUID())
+}
+
+export async function rollbackBatchRestore(projectId: string, rollbackOf: string, signal: AbortSignal, requestId: string) {
+  return submitBatchRestore(projectId, { rollbackOf }, signal, requestId)
 }
 
 export async function listBatchRestoreReceipts(projectId: string, signal: AbortSignal) {
