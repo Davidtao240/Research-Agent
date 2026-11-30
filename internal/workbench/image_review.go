@@ -198,6 +198,9 @@ func (s *Store) queueImageReview(ctx context.Context, projectID, materialID, req
 		if materialImageType(material.Name) == "" || material.Size <= 0 || material.Size > maxMaterialImageBytes {
 			return nil, false, errMaterialImage
 		}
+		if err := checkProjectModelRunBudget(ctx, tx, projectID); err != nil {
+			return nil, false, err
+		}
 		review = &imageReview{ReviewID: rand.Text(), MaterialID: materialID, SourceSHA256: material.SHA256,
 			Status: taskQueued, Model: model.Model, ReasoningEffort: model.ReasoningEffort,
 			CreatedAt: time.Now().UTC().Format(createdAtLayout), RuleRevision: imageReviewRule}

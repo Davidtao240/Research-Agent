@@ -265,6 +265,11 @@ func (s *Store) applyTaskRequest(ctx context.Context, req taskRequest, modelConf
 		case resumeComparisonTask:
 			message = ""
 		case confirmTask:
+			if task.Kind != manuscriptCheckTask && task.Kind != experimentComparisonTask {
+				if err := checkProjectModelRunBudget(ctx, tx, req.ProjectID); err != nil {
+					return Task{}, false, err
+				}
+			}
 			if len(task.Inputs) != 0 {
 				var changed bool
 				if err := tx.QueryRowContext(ctx, `SELECT `+changedTaskInputs+` FROM tasks WHERE ordinal = ?`, task.ordinal).Scan(&changed); err != nil {

@@ -124,6 +124,9 @@ func (s *Store) queueSelectionEditWithFinding(ctx context.Context, projectID str
 	if model.Model == "" {
 		return selectionEdit{}, false, errModelUnavailable
 	}
+	if err := checkProjectModelRunBudget(ctx, tx, projectID); err != nil {
+		return selectionEdit{}, false, err
+	}
 	if finding.reviewID != "" {
 		current, err := currentWorkspaceFile(ctx, tx, projectID, doc.Path)
 		if err != nil {
@@ -208,7 +211,11 @@ func (s *Store) applySelectionEdit(ctx context.Context, projectID, versionID, ed
 		return WorkspaceDocument{}, err
 	}
 	if edit.finding.reviewID != "" {
-		if _, err := insertFindingRecheck(ctx, tx, projectID, edit, file); err != nil {
+		if err := checkProjectModelRunBudget(ctx, tx, projectID); err == nil {
+			if _, err := insertFindingRecheck(ctx, tx, projectID, edit, file); err != nil {
+				return WorkspaceDocument{}, err
+			}
+		} else if !errors.Is(err, errModelRunBudgetExceeded) {
 			return WorkspaceDocument{}, err
 		}
 	}

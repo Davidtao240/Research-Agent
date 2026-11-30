@@ -102,7 +102,17 @@ func projectModelRunsUsed(ctx context.Context, db projectBudgetQuery, projectID 
 	if err := rows.Err(); err != nil {
 		return 0, err
 	}
-	return turnsCount + workflowModelSteps, nil
+	rows.Close()
+	var otherTasksCount int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks
+		WHERE project_id = ? AND workflow_run_id IS NULL
+		AND kind NOT IN (?, ?)
+		AND status <> ?
+		AND NOT (status = ? AND queued_seq IS NULL)`,
+		projectID, manuscriptCheckTask, experimentComparisonTask, taskProposed, taskCancelled).Scan(&otherTasksCount); err != nil {
+		return 0, err
+	}
+	return turnsCount + workflowModelSteps + otherTasksCount, nil
 }
 
 func checkProjectModelRunBudget(ctx context.Context, db projectBudgetQuery, projectID string) error {

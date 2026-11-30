@@ -197,13 +197,27 @@ func insertTurnProposal(ctx context.Context, tx *sql.Tx, turnID string, proposal
 	}
 	// The conversation has seen only version metadata. Reading these excerpts needs approval.
 	if kind != focusedResearchTask && (mode == turnModeConfirmSteps || mode == turnModeAuto) {
-		var model modelSnapshot
-		if len(selections) != 0 {
-			model = editModel
+		canAutoQueue := true
+		if kind != manuscriptCheckTask && kind != experimentComparisonTask {
+			if err := checkProjectModelRunBudget(ctx, tx, projectID); errors.Is(err, errModelRunBudgetExceeded) {
+				canAutoQueue = false
+				if _, err := tx.ExecContext(ctx, `UPDATE tasks SET message = ? WHERE project_id = ? AND task_id = ?`,
+					"该项目已达到单项目模型调用次数上限，请在项目管理中调高上限后确认执行。", projectID, taskID); err != nil {
+					return "", false, err
+				}
+			} else if err != nil {
+				return "", false, err
+			}
 		}
-		queued, err := queueTurnTask(ctx, tx, projectID, taskID, model)
-		if err != nil || queued {
-			return taskID, queued, err
+		if canAutoQueue {
+			var model modelSnapshot
+			if len(selections) != 0 {
+				model = editModel
+			}
+			queued, err := queueTurnTask(ctx, tx, projectID, taskID, model)
+			if err != nil || queued {
+				return taskID, queued, err
+			}
 		}
 	}
 	return taskID, false, insertProposalNotification(ctx, tx, projectID, taskID)

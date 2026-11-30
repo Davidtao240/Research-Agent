@@ -134,6 +134,9 @@ func (s *Store) startAutomaticReview(ctx context.Context, projectID, versionID, 
 	if model.Model == "" {
 		return automaticReview{}, false, errModelUnavailable
 	}
+	if err := checkProjectModelRunBudget(ctx, tx, projectID); err != nil {
+		return automaticReview{}, false, err
+	}
 	id := rand.Text()
 	if _, err := tx.ExecContext(ctx, `INSERT INTO tasks(project_id, task_id, instruction, status, created_at, queued_seq, automatic_review,
 		model_name, reasoning_effort, model_connection)
@@ -186,6 +189,9 @@ func (s *Store) retryAutomaticReview(ctx context.Context, projectID, versionID, 
 		return automaticReview{}, false, errManuscriptReviewState
 	}
 	if err := review.checkReviewRetry(model); err != nil {
+		return automaticReview{}, false, err
+	}
+	if err := checkProjectModelRunBudget(ctx, tx, projectID); err != nil {
 		return automaticReview{}, false, err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO task_requests(project_id, task_id, request_id, action, expected_revision)
