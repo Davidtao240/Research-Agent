@@ -105,31 +105,62 @@ func (s *Store) docxPagesDir() string {
 	return filepath.Join(filepath.Dir(s.objectsDir), docxPagesCacheDir)
 }
 
-func (s *Store) loadCachedDocxPages(cacheKey, expectedSourceSHA256 string) (docxPagesRecord, string, bool) {
+func (s *Store) loadCachedDocxPages(cacheKey, expectedSourceSHA256 string) (docxPagesRecord, []byte, bool) {
 	if !validObjectDigest(cacheKey) {
-		return docxPagesRecord{}, "", false
+		return docxPagesRecord{}, nil, false
 	}
 	dir := s.docxPagesDir()
 	metaRaw, err := os.ReadFile(filepath.Join(dir, cacheKey+".json"))
 	if err != nil {
-		return docxPagesRecord{}, "", false
+		return docxPagesRecord{}, nil, false
 	}
 	var rec docxPagesRecord
 	if err := json.Unmarshal(metaRaw, &rec); err != nil {
-		return docxPagesRecord{}, "", false
+		return docxPagesRecord{}, nil, false
 	}
 	if rec.SourceSHA256 != expectedSourceSHA256 || rec.PageCount <= 0 || !validObjectDigest(rec.PdfSHA256) {
-		return docxPagesRecord{}, "", false
+		return docxPagesRecord{}, nil, false
 	}
-	pdfPath := filepath.Join(dir, cacheKey+".pdf")
-	pdfBytes, err := os.ReadFile(pdfPath)
+	pdfBytes, err := os.ReadFile(filepath.Join(dir, cacheKey+".pdf"))
 	if err != nil || len(pdfBytes) != rec.PdfSize || !bytes.HasPrefix(pdfBytes, []byte("%PDF-")) {
-		return docxPagesRecord{}, "", false
+		return docxPagesRecord{}, nil, false
 	}
 	if fmt.Sprintf("%x", sha256.Sum256(pdfBytes)) != rec.PdfSHA256 {
-		return docxPagesRecord{}, "", false
+		return docxPagesRecord{}, nil, false
 	}
-	return rec, pdfPath, true
+	return rec, pdfBytes, true
+}
+
+// The render cache is shared by source digest, while each material must have
+// its own receipt. The receipt points to an existing cache entry without
+// duplicating its PDF and does not depend on the currently configured renderer.
+func (s *Store) docxPagesReceiptPath(materialID, sourceSHA256, pdfSHA256 string) string {
+	sum := sha256.Sum256([]byte("docx-pages-receipt-v1|" + materialID + "|" + sourceSHA256 + "|" + pdfSHA256))
+	return filepath.Join(s.docxPagesDir(), fmt.Sprintf("%x.receipt", sum))
+}
+
+func (s *Store) registerDocxPagesReceipt(materialID, cacheKey string, rec docxPagesRecord) error {
+	p := s.docxPagesReceiptPath(materialID, rec.SourceSHA256, rec.PdfSHA256)
+	s.docxPagesMu.Lock()
+	defer s.docxPagesMu.Unlock()
+	return writeDocxPagesCacheFile(p, []byte(cacheKey))
+}
+
+func (s *Store) loadDocxPagesReceipt(materialID, sourceSHA256, pdfSHA256 string) (docxPagesRecord, []byte, bool) {
+	if !validObjectDigest(pdfSHA256) {
+		return docxPagesRecord{}, nil, false
+	}
+	s.docxPagesMu.Lock()
+	defer s.docxPagesMu.Unlock()
+	cacheKey, err := os.ReadFile(s.docxPagesReceiptPath(materialID, sourceSHA256, pdfSHA256))
+	if err != nil {
+		return docxPagesRecord{}, nil, false
+	}
+	rec, pdfBytes, hit := s.loadCachedDocxPages(string(cacheKey), sourceSHA256)
+	if !hit || rec.PdfSHA256 != pdfSHA256 {
+		return docxPagesRecord{}, nil, false
+	}
+	return rec, pdfBytes, true
 }
 
 func (s *Store) saveCachedDocxPages(cacheKey string, rec docxPagesRecord, pdfBytes []byte) error {
@@ -141,23 +172,24 @@ func (s *Store) saveCachedDocxPages(cacheKey string, rec docxPagesRecord, pdfByt
 	if err != nil {
 		return err
 	}
-	pdfTmp := filepath.Join(dir, "."+cacheKey+".pdf.tmp")
-	if err := os.WriteFile(pdfTmp, pdfBytes, 0o600); err != nil {
+	if err := writeDocxPagesCacheFile(filepath.Join(dir, cacheKey+".pdf"), pdfBytes); err != nil {
 		return err
 	}
-	if err := os.Rename(pdfTmp, filepath.Join(dir, cacheKey+".pdf")); err != nil {
-		_ = os.Remove(pdfTmp)
+	return writeDocxPagesCacheFile(filepath.Join(dir, cacheKey+".json"), metaRaw)
+}
+
+func writeDocxPagesCacheFile(destination string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(destination), ".docx-pages-*")
+	if err != nil {
 		return err
 	}
-	metaTmp := filepath.Join(dir, "."+cacheKey+".json.tmp")
-	if err := os.WriteFile(metaTmp, metaRaw, 0o600); err != nil {
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.Write(data)
+	closeErr := tmp.Close()
+	if err := errors.Join(writeErr, closeErr); err != nil {
 		return err
 	}
-	if err := os.Rename(metaTmp, filepath.Join(dir, cacheKey+".json")); err != nil {
-		_ = os.Remove(metaTmp)
-		return err
-	}
-	return nil
+	return os.Rename(tmp.Name(), destination)
 }
 
 // countPDFPages counts real PDF pages in pure Go by parsing /Type /Page objects
@@ -285,24 +317,13 @@ func (s *Store) handleRenderDocxPages(docxRenderer string) http.HandlerFunc {
 				"无法找到或访问配置的 DOCX 真分页渲染器，请检查本机环境配置。")
 			return
 		}
-		pdfURL := fmt.Sprintf("%s/%s/materials/%s/docx-pages/pdf",
-			projectsPath, url.PathEscape(projectID), url.PathEscape(materialID))
 		cacheKey := docxPagesCacheKey(material.SHA256, identity)
 
 		s.docxPagesMu.Lock()
 		cachedRec, _, hit := s.loadCachedDocxPages(cacheKey, material.SHA256)
 		s.docxPagesMu.Unlock()
 		if hit {
-			writeJSON(w, http.StatusOK, docxPagesResponse{
-				MaterialID:   material.MaterialID,
-				SourceSHA256: material.SHA256,
-				PageCount:    cachedRec.PageCount,
-				Renderer:     cachedRec.Renderer,
-				PdfSHA256:    cachedRec.PdfSHA256,
-				PdfSize:      cachedRec.PdfSize,
-				PdfURL:       pdfURL,
-				Cached:       true,
-			})
+			s.writeDocxPagesResponse(w, projectID, materialID, cacheKey, cachedRec, true)
 			return
 		}
 
@@ -330,23 +351,42 @@ func (s *Store) handleRenderDocxPages(docxRenderer string) http.HandlerFunc {
 			CreatedAt:    time.Now().UTC().Format(createdAtLayout),
 		}
 		s.docxPagesMu.Lock()
-		saveErr := s.saveCachedDocxPages(cacheKey, rec, pdfBytes)
+		// Another render may have published this source and renderer while we
+		// were rendering. Keep the first valid PDF so issued receipts stay valid.
+		cachedRec, _, hit = s.loadCachedDocxPages(cacheKey, material.SHA256)
+		var saveErr error
+		if hit {
+			rec = cachedRec
+		} else {
+			saveErr = s.saveCachedDocxPages(cacheKey, rec, pdfBytes)
+		}
 		s.docxPagesMu.Unlock()
 		if saveErr != nil {
 			writeStoreError(w, "save docx pages cache", saveErr)
 			return
 		}
-		writeJSON(w, http.StatusOK, docxPagesResponse{
-			MaterialID:   material.MaterialID,
-			SourceSHA256: material.SHA256,
-			PageCount:    rec.PageCount,
-			Renderer:     rec.Renderer,
-			PdfSHA256:    rec.PdfSHA256,
-			PdfSize:      rec.PdfSize,
-			PdfURL:       pdfURL,
-			Cached:       false,
-		})
+		s.writeDocxPagesResponse(w, projectID, materialID, cacheKey, rec, hit)
 	}
+}
+
+func (s *Store) writeDocxPagesResponse(w http.ResponseWriter, projectID, materialID, cacheKey string, rec docxPagesRecord, cached bool) {
+	if err := s.registerDocxPagesReceipt(materialID, cacheKey, rec); err != nil {
+		writeStoreError(w, "register docx pages receipt", err)
+		return
+	}
+	query := url.Values{"sourceSha256": {rec.SourceSHA256}, "pdfSha256": {rec.PdfSHA256}}
+	pdfURL := fmt.Sprintf("%s/%s/materials/%s/docx-pages/pdf?%s",
+		projectsPath, url.PathEscape(projectID), url.PathEscape(materialID), query.Encode())
+	writeJSON(w, http.StatusOK, docxPagesResponse{
+		MaterialID:   materialID,
+		SourceSHA256: rec.SourceSHA256,
+		PageCount:    rec.PageCount,
+		Renderer:     rec.Renderer,
+		PdfSHA256:    rec.PdfSHA256,
+		PdfSize:      rec.PdfSize,
+		PdfURL:       pdfURL,
+		Cached:       cached,
+	})
 }
 
 func (s *Store) handleServeDocxPagesPDF(docxRenderer string) http.HandlerFunc {
@@ -369,30 +409,41 @@ func (s *Store) handleServeDocxPagesPDF(docxRenderer string) http.HandlerFunc {
 			writeError(w, http.StatusConflict, "SOURCE_MISMATCH", "请求的原文件 SHA-256 与当前资料版本不一致。")
 			return
 		}
-		if strings.TrimSpace(docxRenderer) == "" {
-			writeError(w, http.StatusServiceUnavailable, "CAPABILITY_MISSING", "未配置 RESEARCH_DOCX_RENDERER，无法读取真分页 PDF。")
-			return
+		var rec docxPagesRecord
+		var pdfBytes []byte
+		var hit bool
+		if query := r.URL.Query(); query.Has("pdfSha256") {
+			expectedPDF := query.Get("pdfSha256")
+			if !validObjectDigest(expectedPDF) {
+				writeError(w, http.StatusBadRequest, "INVALID_INPUT", "请提供有效的真分页 PDF SHA-256。")
+				return
+			}
+			rec, pdfBytes, hit = s.loadDocxPagesReceipt(materialID, material.SHA256, expectedPDF)
+			if !hit {
+				writeError(w, http.StatusConflict, "RENDER_MISMATCH", "无法读取该资料和摘要对应的真分页 PDF，请重新渲染。")
+				return
+			}
+		} else {
+			// Older clients did not send a rendered digest. Keep their download
+			// path available while receipt URLs always pin a specific PDF.
+			if strings.TrimSpace(docxRenderer) == "" {
+				writeError(w, http.StatusServiceUnavailable, "CAPABILITY_MISSING", "未配置 RESEARCH_DOCX_RENDERER，无法读取真分页 PDF。")
+				return
+			}
+			_, identity, _, err := resolveDocxRenderer(docxRenderer)
+			if err != nil {
+				writeError(w, http.StatusServiceUnavailable, "CAPABILITY_UNAVAILABLE", "配置的 DOCX 真分页渲染器不可用。")
+				return
+			}
+			cacheKey := docxPagesCacheKey(material.SHA256, identity)
+			s.docxPagesMu.Lock()
+			rec, pdfBytes, hit = s.loadCachedDocxPages(cacheKey, material.SHA256)
+			s.docxPagesMu.Unlock()
+			if !hit {
+				writeError(w, http.StatusNotFound, "NOT_FOUND", "尚未生成该 DOCX 的真分页缓存，请先触发真分页渲染。")
+				return
+			}
 		}
-		_, identity, _, err := resolveDocxRenderer(docxRenderer)
-		if err != nil {
-			writeError(w, http.StatusServiceUnavailable, "CAPABILITY_UNAVAILABLE", "配置的 DOCX 真分页渲染器不可用。")
-			return
-		}
-		cacheKey := docxPagesCacheKey(material.SHA256, identity)
-
-		s.docxPagesMu.Lock()
-		rec, pdfPath, hit := s.loadCachedDocxPages(cacheKey, material.SHA256)
-		s.docxPagesMu.Unlock()
-		if !hit {
-			writeError(w, http.StatusNotFound, "NOT_FOUND", "尚未生成该 DOCX 的真分页缓存，请先触发真分页渲染。")
-			return
-		}
-		file, err := os.Open(pdfPath)
-		if err != nil {
-			writeStoreError(w, "open cached docx pages pdf", err)
-			return
-		}
-		defer file.Close()
 
 		pdfName := strings.TrimSuffix(material.Name, path.Ext(material.Name)) + ".pdf"
 		w.Header().Set("Content-Type", "application/pdf")
@@ -400,6 +451,6 @@ func (s *Store) handleServeDocxPagesPDF(docxRenderer string) http.HandlerFunc {
 		w.Header().Set("X-Source-SHA256", material.SHA256)
 		w.Header().Set("X-PDF-SHA256", rec.PdfSHA256)
 		w.Header().Set("X-Page-Count", strconv.Itoa(rec.PageCount))
-		http.ServeContent(w, r, pdfName, time.Time{}, file)
+		http.ServeContent(w, r, pdfName, time.Time{}, bytes.NewReader(pdfBytes))
 	}
 }

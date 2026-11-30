@@ -2,10 +2,8 @@ package workbench
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -232,62 +230,149 @@ func TestDocxPaginationRenderCacheRangeAndIsolation(t *testing.T) {
 }
 
 func TestDocxRenderedPageQuoteInTurnReferences(t *testing.T) {
+	ctx := t.Context()
 	store, err := Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	ctx := context.Background()
-
-	project, _, err := store.createProject(ctx, createProjectInput{
-		RequestID:  "docx-page-quote-proj",
-		Title:      "DOCX 真分页按页引用验证",
-		TemplateID: "freeform",
+	createProject := func(id string) Project {
+		t.Helper()
+		project, _, err := store.createProject(ctx, createProjectInput{RequestID: id, Title: id, TemplateID: "freeform"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return project
+	}
+	project, foreign := createProject("docx-quote"), createProject("foreign-docx-quote")
+	const excerpt = "Second page observation"
+	docx := wordMaterialFixture(t, "First page", excerpt)
+	saveMaterial := func(project Project, name string, data []byte) Material {
+		t.Helper()
+		mat, _, err := store.saveMaterial(ctx, project.ProjectID, name, bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return mat
+	}
+	mat := saveMaterial(project, "report.docx", docx)
+	foreignMat := saveMaterial(foreign, "same-bytes.docx", docx)
+	otherMat := saveMaterial(project, "other.docx", wordMaterialFixture(t, "Different source", excerpt))
+	base := projectsPath + "/" + project.ProjectID
+	foreignBase := projectsPath + "/" + foreign.ProjectID
+	fixturePDF := filepath.Join(t.TempDir(), "two-page.pdf")
+	pdfBytes := buildMinimalMultiPagePDF(2)
+	if err := os.WriteFile(fixturePDF, pdfBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stub := createLatexStubScript(t, "docx-quote-renderer",
+		fmt.Sprintf("copy /Y %q \"%%~2\" >nul", fixturePDF), fmt.Sprintf("cp %q \"$2\"", fixturePDF))
+	model, _ := startFixtureModelServer(t, func(_ int, _ []byte) (int, string) { return http.StatusOK, "Recorded." })
+	handler := NewHandler(store, nil, HandlerConfig{DocxRenderer: stub, Model: model})
+	request := func(t *testing.T, method, route, body string, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequestWithContext(ctx, method, "http://127.0.0.1"+route, strings.NewReader(body))
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		if res.Code != status {
+			t.Fatalf("%s %s: got %d, want %d: %s", method, route, res.Code, status, res.Body)
+		}
+		return res
+	}
+	postQuote := func(t *testing.T, route, requestID string, material Material, quote pdfQuote, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		body, err := json.Marshal(sendTurnInput{RequestID: requestID, Text: "Read page two", ReferenceIDs: []string{material.MaterialID},
+			PDFQuotes: map[string]pdfQuote{material.MaterialID: quote}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return request(t, http.MethodPost, route+"/turns", string(body), status)
+	}
+	renderedDigest := fmt.Sprintf("%x", sha256.Sum256(pdfBytes))
+	quote := pdfQuote{SHA256: mat.SHA256, Page: 2, Text: excerpt, RenderedPDFSHA256: renderedDigest}
+	t.Run("unregistered render is rejected", func(t *testing.T) {
+		postQuote(t, base, "unregistered", mat, quote, http.StatusUnprocessableEntity)
 	})
-	if err != nil {
+	var receipt docxPagesResponse
+	res := request(t, http.MethodPost, base+"/materials/"+mat.MaterialID+"/docx-pages", "", http.StatusOK)
+	if err := json.Unmarshal(res.Body.Bytes(), &receipt); err != nil {
 		t.Fatal(err)
 	}
-	mat, _, err := store.saveMaterial(ctx, project.ProjectID, "report.docx", strings.NewReader("PK\x03\x04fake-docx-bytes"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	renderedDigest := strings.Repeat("c", 64)
-
-	quotes := map[string]pdfQuote{
-		mat.MaterialID: {
-			SHA256:            mat.SHA256,
-			Page:              3,
-			Text:              "第三页实验结论摘录",
-			RenderedPDFSHA256: renderedDigest,
-		},
-	}
-	if !validTurnReferences([]string{mat.MaterialID}, quotes) {
-		t.Fatalf("expected DOCX rendered page quote to pass validTurnReferences")
-	}
-	tx, err := store.db.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	refs, err := resolveTurnReferences(ctx, tx, project.ProjectID, []string{mat.MaterialID}, quotes)
-	if err != nil {
-		t.Fatalf("resolveTurnReferences rejected DOCX page quote: %v", err)
-	}
-	if len(refs) != 1 || refs[0].Format != "word" || refs[0].Page != 3 ||
-		refs[0].Quote != "第三页实验结论摘录" || refs[0].RenderedPDFSHA256 != renderedDigest {
-		t.Fatalf("unexpected resolved DOCX page reference: %+v", refs)
+	if receipt.SourceSHA256 != mat.SHA256 || receipt.PdfSHA256 != renderedDigest || receipt.PageCount != 2 {
+		t.Fatalf("unexpected render receipt: %+v", receipt)
 	}
 
-	// Mismatched DOCX version digest must be rejected.
-	badQuotes := map[string]pdfQuote{
-		mat.MaterialID: {
-			SHA256:            strings.Repeat("d", 64),
-			Page:              3,
-			Text:              "第三页实验结论摘录",
-			RenderedPDFSHA256: renderedDigest,
-		},
-	}
-	if _, err := resolveTurnReferences(ctx, tx, project.ProjectID, []string{mat.MaterialID}, badQuotes); !errors.Is(err, errInvalidTurnReference) {
-		t.Fatalf("expected errInvalidTurnReference on mismatched DOCX SHA-256, got %v", err)
+	t.Run("download pins the registered PDF digest", func(t *testing.T) {
+		res := request(t, http.MethodGet, receipt.PdfURL, "", http.StatusOK)
+		if res.Header().Get("X-PDF-SHA256") != renderedDigest || !bytes.Equal(res.Body.Bytes(), pdfBytes) {
+			t.Fatalf("download did not return the rendered PDF: %v", res.Header())
+		}
+		if !strings.Contains(receipt.PdfURL, "pdfSha256="+renderedDigest) {
+			t.Fatalf("render receipt PDF URL does not pin its digest: %s", receipt.PdfURL)
+		}
+		badURL := strings.Replace(receipt.PdfURL, renderedDigest, strings.Repeat("c", 64), 1)
+		res = request(t, http.MethodGet, badURL, "", http.StatusConflict)
+		if !strings.Contains(res.Body.String(), "RENDER_MISMATCH") {
+			t.Fatalf("wrong PDF digest returned wrong conflict: %s", res.Body)
+		}
+		reopened := NewHandler(store, nil, HandlerConfig{})
+		storedPDF := httptest.NewRecorder()
+		reopened.ServeHTTP(storedPDF, httptest.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1"+receipt.PdfURL, nil))
+		if storedPDF.Code != http.StatusOK || !bytes.Equal(storedPDF.Body.Bytes(), pdfBytes) {
+			t.Fatalf("registered PDF could not be fetched without a renderer: status=%d", storedPDF.Code)
+		}
+	})
+
+	t.Run("same request replays with exact render digest", func(t *testing.T) {
+		res := postQuote(t, base, "valid-page", mat, quote, http.StatusAccepted)
+		var first Turn
+		if err := json.Unmarshal(res.Body.Bytes(), &first); err != nil {
+			t.Fatal(err)
+		}
+		if len(first.References) != 1 || first.References[0].Format != "word" || first.References[0].Page != 2 ||
+			first.References[0].SHA256 != mat.SHA256 || first.References[0].Quote != excerpt || first.References[0].RenderedPDFSHA256 != renderedDigest {
+			t.Fatalf("unexpected turn receipt: %+v", first.References)
+		}
+		if body := request(t, http.MethodGet, base+"/turns/"+first.TurnID+"/stream", "", http.StatusOK).Body.String(); !strings.Contains(body, `"status":"COMPLETED"`) {
+			t.Fatalf("turn did not complete: %s", body)
+		}
+		history := request(t, http.MethodGet, base+"/turns", "", http.StatusOK).Body.String()
+		if !strings.Contains(history, `"renderedPdfSha256":"`+renderedDigest+`"`) {
+			t.Fatalf("turn history omitted rendered digest: %s", history)
+		}
+		res = postQuote(t, base, "valid-page", mat, quote, http.StatusOK)
+		var replay Turn
+		if err := json.Unmarshal(res.Body.Bytes(), &replay); err != nil || replay.TurnID != first.TurnID {
+			t.Fatalf("replay did not return original turn: %+v, %v", replay, err)
+		}
+		for _, digest := range []string{"", strings.Repeat("c", 64)} {
+			changed := quote
+			changed.RenderedPDFSHA256 = digest
+			res := postQuote(t, base, "valid-page", mat, changed, http.StatusConflict)
+			if !strings.Contains(res.Body.String(), "REQUEST_ID_CONFLICT") {
+				t.Fatalf("changed render digest returned wrong conflict: %s", res.Body)
+			}
+		}
+	})
+
+	for _, tc := range []struct {
+		name, route string
+		material    Material
+		quote       pdfQuote
+	}{
+		{"missing-render", base, mat, pdfQuote{SHA256: mat.SHA256, Page: 2, Text: excerpt}},
+		{"wrong-render", base, mat, pdfQuote{SHA256: mat.SHA256, Page: 2, Text: excerpt, RenderedPDFSHA256: strings.Repeat("c", 64)}},
+		{"wrong-source", base, mat, pdfQuote{SHA256: otherMat.SHA256, Page: 2, Text: excerpt, RenderedPDFSHA256: renderedDigest}},
+		{"past-last-page", base, mat, pdfQuote{SHA256: mat.SHA256, Page: 3, Text: excerpt, RenderedPDFSHA256: renderedDigest}},
+		{"other-material", base, otherMat, pdfQuote{SHA256: otherMat.SHA256, Page: 2, Text: excerpt, RenderedPDFSHA256: renderedDigest}},
+		{"foreign-material", foreignBase, mat, quote},
+		{"foreign-identical-bytes", foreignBase, foreignMat, quote},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			postQuote(t, tc.route, tc.name, tc.material, tc.quote, http.StatusUnprocessableEntity)
+		})
 	}
 }

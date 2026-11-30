@@ -255,12 +255,17 @@ function DocxPagesPreviewContent({ projectId, material, quoteBlocked, onPdfQuote
     const controller = new AbortController()
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(65_000)])
     void renderDocxPages(projectId, material.materialId, signal).then((receipt) => {
-      if (!controller.signal.aborted) setStatus({ kind: 'ready', receipt })
+      if (controller.signal.aborted) return
+      if (receipt.materialId !== material.materialId || receipt.sourceSha256 !== material.sha256) {
+        setStatus({ kind: 'error', message: '真分页回执与当前资料版本不一致，请重试。' })
+        return
+      }
+      setStatus({ kind: 'ready', receipt })
     }).catch((error: unknown) => {
       if (!controller.signal.aborted) setStatus({ kind: 'error', message: errorMessage(error) })
     })
     return () => controller.abort()
-  }, [projectId, material.materialId, attempt])
+  }, [projectId, material.materialId, material.sha256, attempt])
 
   if (status.kind === 'loading') return <p className="material-note" role="status">正在渲染 DOCX 真分页 PDF（最多等待 60 秒）…</p>
   if (status.kind === 'error') return (
@@ -281,8 +286,7 @@ function DocxPagesPreviewContent({ projectId, material, quoteBlocked, onPdfQuote
         {receipt.cached ? '命中缓存' : '本次新渲染'} · PDF 大小 {formatSize(receipt.pdfSize)} ·{' '}
         PDF SHA-256 <code title={receipt.pdfSha256}>{receipt.pdfSha256.slice(0, 8)}</code>
       </p>
-      <PdfPreview url={`${receipt.pdfUrl}?sourceSha256=${encodeURIComponent(receipt.sourceSha256)}`}
-        quoteBlocked={quoteBlocked}
+      <PdfPreview url={receipt.pdfUrl} quoteBlocked={quoteBlocked}
         onQuote={onPdfQuote && ((page, text) => onPdfQuote(page, text, receipt.pdfSha256))} />
     </div>
   )

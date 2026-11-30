@@ -105,7 +105,7 @@ func resolveTurnReferences(ctx context.Context, tx *sql.Tx, projectID string, id
 			if (ref.Format != "pdf" && ref.Format != "word") || ref.SHA256 != quote.SHA256 {
 				return nil, errInvalidTurnReference
 			}
-			if ref.Format == "pdf" && quote.RenderedPDFSHA256 != "" {
+			if (ref.Format == "word") != (quote.RenderedPDFSHA256 != "") {
 				return nil, errInvalidTurnReference
 			}
 			ref.Page, ref.Quote, ref.RenderedPDFSHA256 = quote.Page, quote.Text, quote.RenderedPDFSHA256
@@ -115,6 +115,19 @@ func resolveTurnReferences(ctx context.Context, tx *sql.Tx, projectID string, id
 		references = append(references, ref)
 	}
 	return references, nil
+}
+
+func (s *Store) validateDocxPageQuotes(references []TurnReference) error {
+	for _, ref := range references {
+		if ref.Format != "word" || ref.Page == 0 {
+			continue
+		}
+		receipt, _, exists := s.loadDocxPagesReceipt(ref.MaterialID, ref.SHA256, ref.RenderedPDFSHA256)
+		if !exists || ref.Page < 1 || ref.Page > receipt.PageCount {
+			return errInvalidTurnReference
+		}
+	}
+	return nil
 }
 
 func (s *Store) applyWordQuotes(ctx context.Context, references []TurnReference, quotes map[string]wordQuote) error {

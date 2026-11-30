@@ -270,6 +270,14 @@ export function matchesTurnModel(turn: Turn, input: TurnInput) {
   return turn.modelId === undefined || turn.modelId === (input.modelId ?? 'default')
 }
 
+export function matchesTurnPdfQuotes(turn: Turn, input: TurnInput) {
+  const expected = Object.entries(input.pdfQuotes ?? {})
+  return expected.length === (turn.references?.filter((ref) => ref.page !== undefined).length ?? 0)
+    && expected.every(([id, { sha256, page, text, renderedPdfSha256 }]) => turn.references?.some((ref) =>
+      ref.materialId === id && ref.sha256 === sha256 && ref.page === page && ref.quote === text
+      && ref.renderedPdfSha256 === renderedPdfSha256))
+}
+
 export function matchesTurnWordQuotes(turn: Turn, input: TurnInput) {
   const expected = Object.entries(input.wordQuotes ?? {})
   return expected.length === (turn.references?.filter((ref) => ref.wordQuote !== undefined).length ?? 0)
@@ -288,7 +296,8 @@ export function listTurns(projectId: string, signal: AbortSignal, before?: strin
 
 export function sendTurn(projectId: string, input: TurnInput, signal: AbortSignal) {
   return request(turnsPath(projectId), (value): value is Turn => isTurn(value)
-    && value.requestId === input.requestId && matchesTurnModel(value, input) && matchesTurnWordQuotes(value, input)
+    && value.requestId === input.requestId && matchesTurnModel(value, input)
+    && matchesTurnPdfQuotes(value, input) && matchesTurnWordQuotes(value, input)
     && sameManuscriptSelections(manuscriptSelectionsOf(value), manuscriptSelectionsOf(input)), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

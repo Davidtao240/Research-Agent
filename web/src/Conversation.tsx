@@ -11,7 +11,7 @@ import { conversationTurnAnchor, taskArtifactPath } from './tasks'
 import {
   isConversationModelId, isManuscriptSelectionInput, isManuscriptSelectionInputs, isPdfQuotes, isProposedTaskId,
   isWordQuotes, isWorkflowProposal, listTurns, manuscriptSelectionInput, manuscriptSelectionsOf, matchesTurnModel,
-  matchesTurnWordQuotes, sameManuscriptSelections, sendTurn, stopTurn, turnReferenceLimit, turnsPath,
+  matchesTurnPdfQuotes, matchesTurnWordQuotes, sameManuscriptSelections, sendTurn, stopTurn, turnReferenceLimit, turnsPath,
 } from './turns'
 import type {
   ConversationModelId, ConversationModelOption, ManuscriptSelection, ManuscriptSelectionInput, PdfQuote, Turn, TurnEvent,
@@ -76,6 +76,7 @@ function matchesSentReference(input: TurnInput, reference: TurnReference) {
   if (!input.referenceIds?.includes(reference.materialId)) return false
   const pdf = input.pdfQuotes?.[reference.materialId]
   if (pdf) return pdf.page === reference.page && pdf.sha256 === reference.sha256 && pdf.text === reference.quote
+    && pdf.renderedPdfSha256 === reference.renderedPdfSha256
   const word = input.wordQuotes?.[reference.materialId]
   if (word) return word.sha256 === reference.sha256 && word.text === reference.wordQuote
   return reference.page === undefined && reference.wordQuote === undefined
@@ -220,7 +221,8 @@ export function Conversation({ projectId, defaultTurnMode = 'CHAT', autoFocus = 
     if (!attempt) return
     const sent = manuscriptSelectionsOf(attempt)
     if (items.some((turn) => turn.requestId === attempt.requestId && matchesTurnModel(turn, attempt)
-      && matchesTurnWordQuotes(turn, attempt) && sameManuscriptSelections(manuscriptSelectionsOf(turn), sent))) finishAttempt(attempt)
+      && matchesTurnPdfQuotes(turn, attempt) && matchesTurnWordQuotes(turn, attempt)
+      && sameManuscriptSelections(manuscriptSelectionsOf(turn), sent))) finishAttempt(attempt)
   })
 
   useEffect(() => {
