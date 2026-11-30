@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path"
 	"strings"
@@ -244,14 +245,50 @@ func scanScriptRun(row interface{ Scan(...any) error }) (ScriptRun, error) {
 
 func recoverInterruptedScriptRuns(tx *sql.Tx) error {
 	now := time.Now().UTC().Format(createdAtLayout)
-	_, err := tx.Exec(`UPDATE script_runs
+	rows, err := tx.Query(`UPDATE script_runs
 		SET status = 'INTERRUPTED',
 			phase = ?,
 			error_message = CASE WHEN error_message = '' THEN ? ELSE error_message END,
 			finished_at = CASE WHEN finished_at = '' THEN ? ELSE finished_at END
-		WHERE status IN ('QUEUED', 'RUNNING', 'CANCELLING')`,
+		WHERE status IN ('QUEUED', 'RUNNING', 'CANCELLING')
+		RETURNING project_id, run_id, script_path`,
 		scriptPhaseInterrupted, "服务重启中断了受限脚本运行。可确认后重新提交。", now)
-	return err
+	if err != nil {
+		return err
+	}
+	type interruptedScript struct {
+		projectID  string
+		runID      string
+		scriptPath string
+	}
+	var recovered []interruptedScript
+	for rows.Next() {
+		var item interruptedScript
+		if err := rows.Scan(&item.projectID, &item.runID, &item.scriptPath); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		recovered = append(recovered, item)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, item := range recovered {
+		if err := appendProjectEvent(context.Background(), tx, item.projectID, projectEventScriptUpdated, item.runID,
+			fmt.Sprintf("服务重启中断了受限脚本 %s", item.scriptPath), map[string]any{
+				"runId":      item.runID,
+				"scriptPath": item.scriptPath,
+				"status":     scriptStatusInterrupted,
+				"reason":     "server_restart",
+			}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) saveObjectBytes(digest string, data []byte) error {

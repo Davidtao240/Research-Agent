@@ -28,6 +28,7 @@ const projectEventsSchema = `
 
 const (
 	projectEventFileSaved          = "file.saved"
+	projectEventTurnUpdated        = "turn.updated"
 	projectEventTaskUpdated        = "task.updated"
 	projectEventWorkflowStep       = "workflow.step"
 	projectEventWorkflowCheckpoint = "workflow.checkpoint"
@@ -196,21 +197,11 @@ func (s *Store) handleProjectEvents(w http.ResponseWriter, r *http.Request) {
 	if _, err := fmt.Fprintf(w, "event: snapshot\nid: %d\ndata: %s\n\n", snapshot.LatestSeq, snapshotJSON); err != nil || controller.Flush() != nil {
 		return
 	}
-	cursor := after
+	cursor := max(after, snapshot.LatestSeq)
 	for _, item := range snapshot.Items {
-		itemJSON, err := json.Marshal(item)
-		if err != nil {
-			return
-		}
-		if _, err := fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", item.Seq, item.Kind, itemJSON); err != nil || controller.Flush() != nil {
-			return
-		}
 		if item.Seq > cursor {
 			cursor = item.Seq
 		}
-	}
-	if snapshot.LatestSeq > cursor {
-		cursor = snapshot.LatestSeq
 	}
 
 	poll := time.NewTicker(200 * time.Millisecond)

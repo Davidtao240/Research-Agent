@@ -103,10 +103,44 @@ func recoverInterruptedTurns(tx *sql.Tx) error {
 		SELECT turn_id, 'done', 'INTERRUPTED', ? FROM turns WHERE status = 'RUNNING'`, message); err != nil {
 		return err
 	}
-	_, err := tx.Exec(`UPDATE turns SET status = 'INTERRUPTED', message = ?,
+	rows, err := tx.Query(`UPDATE turns SET status = 'INTERRUPTED', message = ?,
 		event_seq = (SELECT MAX(seq) FROM turn_events WHERE turn_id = turns.turn_id)
-		WHERE status = 'RUNNING'`, message)
-	return err
+		WHERE status = 'RUNNING'
+		RETURNING project_id, turn_id`, message)
+	if err != nil {
+		return err
+	}
+	type interruptedTurn struct {
+		projectID string
+		turnID    string
+	}
+	var recovered []interruptedTurn
+	for rows.Next() {
+		var item interruptedTurn
+		if err := rows.Scan(&item.projectID, &item.turnID); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		recovered = append(recovered, item)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, item := range recovered {
+		if err := appendProjectEvent(context.Background(), tx, item.projectID, projectEventTurnUpdated, item.turnID,
+			"服务重启中断了进行中的对话回复", map[string]any{
+				"turnId": item.turnID,
+				"status": "INTERRUPTED",
+				"reason": "server_restart",
+			}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func scanTurn(row interface{ Scan(...any) error }) (Turn, error) {
