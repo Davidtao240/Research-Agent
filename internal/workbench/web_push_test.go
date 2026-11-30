@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -91,21 +92,24 @@ func TestWebPushConfigSubscriptionsAndMigrationV68(t *testing.T) {
 
 	// 3. Subscription validation rejects non-HTTPS remote endpoints and bad keys.
 	badInputs := []string{
-		`{"endpoint":"http://push.example.com/sub/1","p256dh":"BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4","auth":"BTBZMqHH6r4Tts7J_aSIgg"}`,
-		`{"endpoint":"ftp://push.example.com/sub/1","p256dh":"BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4","auth":"BTBZMqHH6r4Tts7J_aSIgg"}`,
-		`{"endpoint":"https://push.example.com/sub/1","p256dh":"short","auth":"BTBZMqHH6r4Tts7J_aSIgg"}`,
-		`{"endpoint":"https://push.example.com/sub/1","p256dh":"BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4","auth":"bad"}`,
-		`{"endpoint":"https://push.example.com/sub/1","p256dh":"BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4","auth":"BTBZMqHH6r4Tts7J_aSIgg","keys":{"p256dh":"DIFFERENT_KEY_1234567890","auth":"BTBZMqHH6r4Tts7J_aSIgg"}}`,
+		`{"endpoint":"http://fcm.googleapis.com/sub/1","p256dh":"BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4","auth":"BTBZMqHH6r4Tts7J_aSIgg"}`,
+		`{"endpoint":"ftp://fcm.googleapis.com/sub/1","p256dh":"BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4","auth":"BTBZMqHH6r4Tts7J_aSIgg"}`,
+		`{"endpoint":"https://fcm.googleapis.com/sub/1","p256dh":"short","auth":"BTBZMqHH6r4Tts7J_aSIgg"}`,
+		`{"endpoint":"https://fcm.googleapis.com/sub/1","p256dh":"BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","auth":"BTBZMqHH6r4Tts7J_aSIgg"}`,
+		`{"endpoint":"https://fcm.googleapis.com/sub/1","p256dh":"BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4","auth":"AAAAAAAAAAA"}`,
+		`{"endpoint":"http://localhost:9999/push/local","p256dh":"BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4","auth":"BTBZMqHH6r4Tts7J_aSIgg"}`,
+		`{"endpoint":"https://fcm.googleapis.com/sub/1","p256dh":"BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4","auth":"bad"}`,
+		`{"endpoint":"https://fcm.googleapis.com/sub/1","p256dh":"BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4","auth":"BTBZMqHH6r4Tts7J_aSIgg","keys":{"p256dh":"DIFFERENT_KEY_1234567890","auth":"BTBZMqHH6r4Tts7J_aSIgg"}}`,
 	}
 	for _, body := range badInputs {
 		req(configured, http.MethodPost, webPushSubscriptionsPath, body, http.StatusBadRequest)
 	}
 
 	// 4. Create HTTPS subscription (201) + idempotent replay (200) + key rotation update (200).
-	const sub1Body = `{"endpoint":"https://push.example.com/sub/alpha","p256dh":"BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4","auth":"BTBZMqHH6r4Tts7J_aSIgg"}`
+	const sub1Body = `{"endpoint":"https://fcm.googleapis.com/sub/alpha","p256dh":"BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4","auth":"BTBZMqHH6r4Tts7J_aSIgg"}`
 	createdRes := req(configured, http.MethodPost, webPushSubscriptionsPath, sub1Body, http.StatusCreated)
 	var sub1 pushSubscriptionRecord
-	if err := json.Unmarshal(createdRes.Body.Bytes(), &sub1); err != nil || sub1.SubscriptionID == "" || sub1.Endpoint != "https://push.example.com/sub/alpha" {
+	if err := json.Unmarshal(createdRes.Body.Bytes(), &sub1); err != nil || sub1.SubscriptionID == "" || sub1.Endpoint != "https://fcm.googleapis.com/sub/alpha" {
 		t.Fatalf("unexpected created subscription: %+v (%v)", sub1, err)
 	}
 
@@ -115,8 +119,8 @@ func TestWebPushConfigSubscriptionsAndMigrationV68(t *testing.T) {
 		t.Fatalf("idempotent replay changed subscription: %+v vs %+v (%v)", sub1Replay, sub1, err)
 	}
 
-	// Nested keys payload with localhost loopback endpoint is accepted.
-	const sub2Body = `{"endpoint":"http://localhost:9999/push/local","keys":{"p256dh":"BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQtUbVlUls0VJXg7A8u-Ts1XbjhazAkj7I99e8QcYP7DkM","auth":"tBHItJI5svbpez7KI4CCXg"}}`
+	// A second browser service accepts the nested keys format produced by PushSubscription.toJSON().
+	const sub2Body = `{"endpoint":"https://updates.push.services.mozilla.com/wpush/v2/beta","keys":{"p256dh":"BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4","auth":"BTBZMqHH6r4Tts7J_aSIgg"}}`
 	req(configured, http.MethodPost, webPushSubscriptionsPath, sub2Body, http.StatusCreated)
 
 	res = req(configured, http.MethodGet, webPushConfigPath, "", http.StatusOK)
@@ -125,7 +129,7 @@ func TestWebPushConfigSubscriptionsAndMigrationV68(t *testing.T) {
 	}
 
 	// 5. Delete via JSON body and via query param; verify idempotency.
-	delRes := req(configured, http.MethodDelete, webPushSubscriptionsPath, `{"endpoint":"https://push.example.com/sub/alpha"}`, http.StatusOK)
+	delRes := req(configured, http.MethodDelete, webPushSubscriptionsPath, `{"endpoint":"https://fcm.googleapis.com/sub/alpha"}`, http.StatusOK)
 	var delBody struct {
 		Removed           bool `json:"removed"`
 		SubscriptionCount int  `json:"subscriptionCount"`
@@ -134,7 +138,7 @@ func TestWebPushConfigSubscriptionsAndMigrationV68(t *testing.T) {
 		t.Fatalf("unexpected delete response: %+v (%v)", delBody, err)
 	}
 	// Repeating delete returns removed=false cleanly.
-	delRes2 := req(configured, http.MethodDelete, webPushSubscriptionsPath, `{"endpoint":"https://push.example.com/sub/alpha"}`, http.StatusOK)
+	delRes2 := req(configured, http.MethodDelete, webPushSubscriptionsPath, `{"endpoint":"https://fcm.googleapis.com/sub/alpha"}`, http.StatusOK)
 	if err := json.Unmarshal(delRes2.Body.Bytes(), &delBody); err != nil || delBody.Removed || delBody.SubscriptionCount != 1 {
 		t.Fatalf("unexpected repeated delete response: %+v (%v)", delBody, err)
 	}
@@ -159,7 +163,7 @@ func TestWebPushConfigSubscriptionsAndMigrationV68(t *testing.T) {
 
 	// Delete remaining subscription via query parameter on restored store.
 	restoredHandler := NewHandler(restored, nil, HandlerConfig{})
-	qDelRes := req(restoredHandler, http.MethodDelete, webPushSubscriptionsPath+"?endpoint=http://localhost:9999/push/local", "", http.StatusOK)
+	qDelRes := req(restoredHandler, http.MethodDelete, webPushSubscriptionsPath+"?endpoint=https://updates.push.services.mozilla.com/wpush/v2/beta", "", http.StatusOK)
 	if err := json.Unmarshal(qDelRes.Body.Bytes(), &delBody); err != nil || !delBody.Removed || delBody.SubscriptionCount != 0 {
 		t.Fatalf("unexpected query delete response: %+v (%v)", delBody, err)
 	}
@@ -196,8 +200,109 @@ func TestWebPushConfigSubscriptionsAndMigrationV68(t *testing.T) {
 	if _, err := upgraded.getProject(ctx, "p-v67"); err != nil {
 		t.Fatalf("v67 project lost after upgrade: %v", err)
 	}
-	if _, created, err := upgraded.upsertPushSubscription(ctx, "https://push.example.com/upgraded", "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4", "BTBZMqHH6r4Tts7J_aSIgg"); err != nil || !created {
+	if _, created, err := upgraded.upsertPushSubscription(ctx, "https://fcm.googleapis.com/upgraded", "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4", "BTBZMqHH6r4Tts7J_aSIgg"); err != nil || !created {
 		t.Fatalf("upgraded v68 store failed to persist push subscription: created=%v err=%v", created, err)
+	}
+}
+
+func TestWebPushDeliveryEndpointSafety(t *testing.T) {
+	for _, endpoint := range []string{
+		"https://fcm.googleapis.com/fcm/send/test",
+		"https://jmt17.google.com/fcm/send/test",
+		"https://updates.push.services.mozilla.com/wpush/v2/test",
+		"https://web.push.apple.com/test",
+		"https://wns2-db5p.notify.windows.com/test",
+	} {
+		if _, ok := webPushDeliveryEndpoint(endpoint, false); !ok {
+			t.Errorf("browser endpoint rejected: %s", endpoint)
+		}
+	}
+	for _, endpoint := range []string{
+		"http://127.0.0.1/push",
+		"https://localhost/push",
+		"https://[::1]/push",
+		"https://10.0.0.1/push",
+		"https://push.example.com/push",
+		"http://fcm.googleapis.com/push",
+		"https://fcm.googleapis.com:8443/push",
+		"https://fcm.googleapis.com.example.com/push",
+		"https://web.push.apple.com.example.com/push",
+	} {
+		if _, ok := webPushDeliveryEndpoint(endpoint, false); ok {
+			t.Errorf("production unexpectedly accepted %s", endpoint)
+		}
+	}
+	if _, ok := webPushDeliveryEndpoint("http://127.0.0.1:9876/push", true); !ok {
+		t.Error("injected receiver must support loopback")
+	}
+	for _, address := range []string{"127.0.0.1", "10.0.0.1", "169.254.169.254", "100.64.0.1", "::1", "fd00::1", "::ffff:192.168.1.1"} {
+		if publicWebPushAddress(netip.MustParseAddr(address)) {
+			t.Errorf("production unexpectedly accepted non-public address %s", address)
+		}
+	}
+	for _, address := range []string{"8.8.8.8", "2001:4860:4860::8888"} {
+		if !publicWebPushAddress(netip.MustParseAddr(address)) {
+			t.Errorf("production rejected public address %s", address)
+		}
+	}
+}
+
+func TestWebPushDeliveryStopsAtRedirect(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	var redirectHits atomic.Int32
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, "/destination", http.StatusTemporaryRedirect)
+			return
+		}
+		redirectHits.Add(1)
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer gateway.Close()
+
+	ctx := t.Context()
+	project, _, err := store.createProject(ctx, createProjectInput{RequestID: "push-redirect", Title: "Push redirect", TemplateID: "freeform"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.upsertPushSubscription(ctx, gateway.URL+"/redirect", webPushExamplePublicKey, webPushExampleAuth); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.enqueueWebPush(ctx, project.ProjectID, "redirect-check", map[string]any{"body": "test"}); err != nil {
+		t.Fatal(err)
+	}
+	store.configureWebPush(webPushConfig{HTTPClient: gateway.Client()})
+
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		deliveries, err := store.listPushDeliveries(ctx, project.ProjectID, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(deliveries) == 1 && deliveries[0].Status != webPushDeliveryPending {
+			if deliveries[0].Status != webPushDeliveryFailed || deliveries[0].HTTPStatus != http.StatusTemporaryRedirect || redirectHits.Load() != 0 {
+				t.Fatalf("delivery followed redirect: %+v, destination hits=%d", deliveries[0], redirectHits.Load())
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("redirect delivery did not settle")
+}
+
+func TestWebPushProjectURL(t *testing.T) {
+	for target, want := range map[string]string{
+		"task":        "/?project=project%26name&task=some%2Brun",
+		"workflowRun": "/?project=project%26name&workflowRun=some%2Brun",
+		"scriptRun":   "/?project=project%26name&scriptRun=some%2Brun&tab=compute",
+	} {
+		if got := webPushProjectURL("project&name", target, "some+run"); got != want {
+			t.Errorf("%s link = %q, want %q", target, got, want)
+		}
 	}
 }
 
@@ -277,12 +382,13 @@ func TestWebPushServerDeliveryRetryExpiryDedupAndMigrationV70(t *testing.T) {
 	const subject = "mailto:push-test@example.com"
 
 	var (
-		mu             sync.Mutex
-		okHits         int
-		okAuthHeader   string
-		okPayload      string
-		retryHits      atomic.Int32
-		goneHits       atomic.Int32
+		mu           sync.Mutex
+		okHits       int
+		okAuthHeader string
+		okEncoding   string
+		okPayload    []byte
+		retryHits    atomic.Int32
+		goneHits     atomic.Int32
 	)
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		bodyBytes, _ := io.ReadAll(r.Body)
@@ -291,7 +397,8 @@ func TestWebPushServerDeliveryRetryExpiryDedupAndMigrationV70(t *testing.T) {
 			mu.Lock()
 			okHits++
 			okAuthHeader = r.Header.Get("Authorization")
-			okPayload = string(bodyBytes)
+			okEncoding = r.Header.Get("Content-Encoding")
+			okPayload = bodyBytes
 			mu.Unlock()
 			w.WriteHeader(http.StatusCreated)
 		case "/sub/retry":
@@ -406,14 +513,27 @@ func TestWebPushServerDeliveryRetryExpiryDedupAndMigrationV70(t *testing.T) {
 
 	// Verify (a) VAPID Authorization header & payload receipt on /sub/ok.
 	mu.Lock()
-	gotOKHits, gotAuth, gotPayload := okHits, okAuthHeader, okPayload
+	gotOKHits, gotAuth, gotEncoding, gotPayload := okHits, okAuthHeader, okEncoding, okPayload
 	mu.Unlock()
 	if gotOKHits != 1 {
 		t.Fatalf("expected 1 hit on /sub/ok, got %d", gotOKHits)
 	}
 	verifyVAPIDHeader(t, gotAuth, pubB64, gateway.URL, subject, &privKey.PublicKey)
-	if !strings.Contains(gotPayload, proposed.TaskID) || !strings.Contains(gotPayload, taskSucceeded) {
-		t.Fatalf("unexpected push payload on /sub/ok: %s", gotPayload)
+	if gotEncoding != "aes128gcm" || json.Valid(gotPayload) {
+		t.Fatalf("expected encrypted push body, got encoding %q, body length %d", gotEncoding, len(gotPayload))
+	}
+	plaintext := decryptRFCWebPush(t, gotPayload)
+	var notification struct {
+		EntityID string `json:"entityId"`
+		Status   string `json:"status"`
+		URL      string `json:"url"`
+	}
+	if err := json.Unmarshal(plaintext, &notification); err != nil {
+		t.Fatal(err)
+	}
+	wantURL := "/?project=" + project.ProjectID + "&task=" + proposed.TaskID
+	if notification.EntityID != proposed.TaskID || notification.Status != taskSucceeded || notification.URL != wantURL {
+		t.Fatalf("unexpected decrypted task notification: %+v", notification)
 	}
 
 	// Verify (c) retry succeeded on attempt 2.
@@ -492,7 +612,7 @@ func TestWebPushServerDeliveryRetryExpiryDedupAndMigrationV70(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := legacyDB.ExecContext(ctx, `INSERT INTO push_subscriptions (subscription_id, endpoint, p256dh, auth, created_at)
-		VALUES ('sub-v69', 'https://push.example.com/v69', ?, ?, ?)`, sampleP256dh, sampleAuth, now); err != nil {
+		VALUES ('sub-v69', 'https://fcm.googleapis.com/v69', ?, ?, ?)`, sampleP256dh, sampleAuth, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := legacyDB.Close(); err != nil {
@@ -506,8 +626,8 @@ func TestWebPushServerDeliveryRetryExpiryDedupAndMigrationV70(t *testing.T) {
 	defer upgraded.Close()
 
 	var ver int
-	if err := upgraded.db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&ver); err != nil || ver != 70 {
-		t.Fatalf("expected upgraded schema version 70, got %d (%v)", ver, err)
+	if err := upgraded.db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&ver); err != nil || ver != workspaceSchemaVersion {
+		t.Fatalf("expected upgraded workspace schema, got %d (%v)", ver, err)
 	}
 	if count, err := upgraded.countPushSubscriptions(ctx); err != nil || count != 1 {
 		t.Fatalf("expected existing v69 push subscription active after v70 upgrade, got count=%d err=%v", count, err)

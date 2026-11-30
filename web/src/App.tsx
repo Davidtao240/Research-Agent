@@ -68,6 +68,7 @@ function projectUrl(projectId: string | null, target?: ProjectTarget) {
   else url.searchParams.set('project', projectId)
   if (projectId === null || projectId !== previousProject || target) {
     url.searchParams.delete('tab')
+    url.searchParams.delete('scriptRun')
   }
   if (projectId !== null && target?.taskId) url.searchParams.set('task', target.taskId)
   else url.searchParams.delete('task')

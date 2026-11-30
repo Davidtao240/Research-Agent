@@ -16,7 +16,9 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -79,12 +81,13 @@ const (
 var errPushSubscriptionLimit = errors.New("push subscription limit reached")
 
 type webPushConfig struct {
-	PublicKey    string
-	PrivateKey   string
-	Subject      string
-	HTTPClient   *http.Client
-	MaxAttempts  int
-	RetryBackoff time.Duration
+	PublicKey     string
+	PrivateKey    string
+	Subject       string
+	HTTPClient    *http.Client
+	fixtureClient bool
+	MaxAttempts   int
+	RetryBackoff  time.Duration
 }
 
 type webPushDispatcher struct {
@@ -218,6 +221,98 @@ func validPushEndpoint(raw string) (string, bool) {
 	}
 }
 
+func webPushDeliveryEndpoint(raw string, fixtureClient bool) (string, bool) {
+	endpoint, ok := validPushEndpoint(raw)
+	if !ok || strings.Contains(endpoint, "#") {
+		return "", false
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return "", false
+	}
+	if fixtureClient && isLoopbackHost(u.Host) {
+		return endpoint, true
+	}
+	host := strings.ToLower(u.Hostname())
+	if u.Scheme != "https" || (!strings.EqualFold(u.Host, host) && !strings.EqualFold(u.Host, host+":443")) {
+		return "", false
+	}
+	switch host {
+	case "fcm.googleapis.com", "jmt17.google.com", "updates.push.services.mozilla.com":
+		return endpoint, true
+	}
+	// Apple APNs and Microsoft WNS use service-owned subdomains.
+	if strings.HasSuffix(host, ".push.apple.com") || strings.HasSuffix(host, ".notify.windows.com") {
+		return endpoint, true
+	}
+	return "", false
+}
+
+var webPushNonPublicRanges = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("2001::/23"),
+	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("2002::/16"),
+	netip.MustParsePrefix("3fff::/20"),
+}
+
+var webPushIPv6Global = netip.MustParsePrefix("2000::/3")
+
+func publicWebPushAddress(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if !addr.IsGlobalUnicast() || addr.IsPrivate() || (addr.Is6() && !webPushIPv6Global.Contains(addr)) {
+		return false
+	}
+	for _, prefix := range webPushNonPublicRanges {
+		if prefix.Contains(addr) {
+			return false
+		}
+	}
+	return true
+}
+
+func newWebPushHTTPClient() *http.Client {
+	dialer := &net.Dialer{Timeout: defaultWebPushHTTPTimeout}
+	return &http.Client{
+		Timeout:       defaultWebPushHTTPTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport: &http.Transport{
+			ForceAttemptHTTP2: true,
+			IdleConnTimeout:   90 * time.Second,
+			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+				host, port, err := net.SplitHostPort(address)
+				if err != nil {
+					return nil, err
+				}
+				addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+				if err != nil {
+					return nil, err
+				}
+				for _, addr := range addrs {
+					if !publicWebPushAddress(addr) {
+						return nil, errors.New("push service resolved to a non-public address")
+					}
+				}
+				// Connect to the addresses just validated; TLS still authenticates the push hostname.
+				for _, addr := range addrs {
+					conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(addr.String(), port))
+					if dialErr == nil {
+						return conn, nil
+					}
+				}
+				return nil, errors.New("unable to connect to the push service")
+			},
+		},
+	}
+}
+
 func validPushKeyToken(value string, minLen, maxLen int) bool {
 	value = strings.TrimSpace(value)
 	if len(value) < minLen || len(value) > maxLen {
@@ -297,9 +392,12 @@ func (p webPush) handleUpsertSubscription(w http.ResponseWriter, r *http.Request
 	if !readJSON(w, r, &input, 16<<10) {
 		return
 	}
-	endpoint, ok := validPushEndpoint(input.Endpoint)
+	p.store.push.mu.Lock()
+	fixtureClient := p.store.push.cfg.fixtureClient
+	p.store.push.mu.Unlock()
+	endpoint, ok := webPushDeliveryEndpoint(input.Endpoint, fixtureClient)
 	if !ok {
-		writeError(w, http.StatusBadRequest, "INVALID_INPUT", "推送订阅端点必须是有效的 HTTPS（或本机回环）地址。")
+		writeError(w, http.StatusBadRequest, "INVALID_INPUT", "推送订阅端点必须是受支持的浏览器推送服务的 HTTPS 地址。")
 		return
 	}
 	p256dh := strings.TrimSpace(input.P256dh)
@@ -322,7 +420,7 @@ func (p webPush) handleUpsertSubscription(w http.ResponseWriter, r *http.Request
 			auth = ka
 		}
 	}
-	if !validPushKeyToken(p256dh, 16, 512) || !validPushKeyToken(auth, 8, 256) {
+	if _, _, err := parseWebPushSubscriptionKeys(p256dh, auth); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_INPUT", "请提供有效的浏览器推送加密密钥（p256dh 与 auth）。")
 		return
 	}
@@ -553,8 +651,13 @@ func (s *Store) configureWebPush(cfg webPushConfig) {
 	if cfg.RetryBackoff <= 0 {
 		cfg.RetryBackoff = defaultWebPushRetryBackoff
 	}
+	cfg.fixtureClient = cfg.HTTPClient != nil
 	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = &http.Client{Timeout: defaultWebPushHTTPTimeout}
+		cfg.HTTPClient = newWebPushHTTPClient()
+	} else {
+		client := *cfg.HTTPClient
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		cfg.HTTPClient = &client
 	}
 
 	s.push.mu.Lock()
@@ -666,6 +769,14 @@ func (s *Store) enqueueWebPush(ctx context.Context, projectID, eventKey string, 
 	return inserted, nil
 }
 
+func webPushProjectURL(projectID, target, entityID string) string {
+	query := url.Values{"project": {projectID}, target: {entityID}}
+	if target == "scriptRun" {
+		query.Set("tab", "compute")
+	}
+	return "/?" + query.Encode()
+}
+
 func (s *Store) notifyWebPushAfterTaskFinish(ctx context.Context, projectID string, task Task, status string) {
 	if task.workflowRunID != "" {
 		var wfStatus, workflowKey string
@@ -682,6 +793,7 @@ func (s *Store) notifyWebPushAfterTaskFinish(ctx context.Context, projectID stri
 				"kind":        projectEventWorkflowStep,
 				"projectId":   projectID,
 				"entityId":    task.workflowRunID,
+				"url":         webPushProjectURL(projectID, "workflowRun", task.workflowRunID),
 				"workflowKey": workflowKey,
 				"status":      wfStatus,
 				"title":       "工作流状态更新",
@@ -696,6 +808,7 @@ func (s *Store) notifyWebPushAfterTaskFinish(ctx context.Context, projectID stri
 			"kind":      projectEventTaskUpdated,
 			"projectId": projectID,
 			"entityId":  task.TaskID,
+			"url":       webPushProjectURL(projectID, "task", task.TaskID),
 			"taskKind":  task.Kind,
 			"status":    status,
 			"title":     "研究任务状态更新",
@@ -710,6 +823,7 @@ func (s *Store) notifyWebPushScriptRun(ctx context.Context, projectID, runID, sc
 		"kind":       projectEventScriptUpdated,
 		"projectId":  projectID,
 		"entityId":   runID,
+		"url":        webPushProjectURL(projectID, "scriptRun", runID),
 		"scriptPath": scriptPath,
 		"status":     status,
 		"title":      "受限脚本运行更新",
@@ -733,6 +847,8 @@ type pendingPushDelivery struct {
 	deliveryID     string
 	subscriptionID string
 	endpoint       string
+	p256dh         string
+	auth           string
 	active         bool
 	payloadJSON    string
 	attempts       int
@@ -743,7 +859,7 @@ func (s *Store) dispatchWebPushDeliveries(ctx context.Context) error {
 	cfg := s.push.cfg
 	s.push.mu.Unlock()
 	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = &http.Client{Timeout: defaultWebPushHTTPTimeout}
+		cfg.HTTPClient = newWebPushHTTPClient()
 	}
 	if cfg.MaxAttempts <= 0 {
 		cfg.MaxAttempts = defaultWebPushMaxAttempts
@@ -752,7 +868,7 @@ func (s *Store) dispatchWebPushDeliveries(ctx context.Context) error {
 		cfg.RetryBackoff = defaultWebPushRetryBackoff
 	}
 
-	rows, err := s.db.QueryContext(ctx, `SELECT d.delivery_id, d.subscription_id, s.endpoint, s.active, d.payload_json, d.attempts
+	rows, err := s.db.QueryContext(ctx, `SELECT d.delivery_id, d.subscription_id, s.endpoint, s.p256dh, s.auth, s.active, d.payload_json, d.attempts
 		FROM web_push_deliveries d
 		JOIN push_subscriptions s ON s.subscription_id = d.subscription_id
 		WHERE d.status = ?
@@ -764,7 +880,7 @@ func (s *Store) dispatchWebPushDeliveries(ctx context.Context) error {
 	for rows.Next() {
 		var item pendingPushDelivery
 		var active int
-		if err := rows.Scan(&item.deliveryID, &item.subscriptionID, &item.endpoint, &active, &item.payloadJSON, &item.attempts); err != nil {
+		if err := rows.Scan(&item.deliveryID, &item.subscriptionID, &item.endpoint, &item.p256dh, &item.auth, &active, &item.payloadJSON, &item.attempts); err != nil {
 			_ = rows.Close()
 			return err
 		}
@@ -797,14 +913,27 @@ func (s *Store) deliverOneWebPush(ctx context.Context, cfg webPushConfig, item p
 		return
 	}
 
+	fail := func(message string) {
+		_, _ = s.db.ExecContext(ctx, `UPDATE web_push_deliveries
+			SET status = ?, attempts = attempts + 1, http_status = 0, last_error = ?, updated_at = ?
+			WHERE delivery_id = ?`, webPushDeliveryFailed, message, nowStr(), item.deliveryID)
+	}
+	endpoint, ok := webPushDeliveryEndpoint(item.endpoint, cfg.fixtureClient)
+	if !ok {
+		fail("unsupported browser push endpoint")
+		return
+	}
+	payload, err := encryptWebPushPayload([]byte(item.payloadJSON), item.p256dh, item.auth)
+	if err != nil {
+		fail(err.Error())
+		return
+	}
+
 	var authHeader string
 	if isVAPIDConfigured(cfg.PublicKey, cfg.PrivateKey, cfg.Subject) {
-		var err error
-		authHeader, err = signVAPIDAuthHeader(item.endpoint, cfg.Subject, cfg.PublicKey, cfg.PrivateKey, time.Now().UTC())
+		authHeader, err = signVAPIDAuthHeader(endpoint, cfg.Subject, cfg.PublicKey, cfg.PrivateKey, time.Now().UTC())
 		if err != nil {
-			_, _ = s.db.ExecContext(ctx, `UPDATE web_push_deliveries
-				SET status = ?, attempts = attempts + 1, last_error = ?, updated_at = ?
-				WHERE delivery_id = ?`, webPushDeliveryFailed, err.Error(), nowStr(), item.deliveryID)
+			fail(err.Error())
 			return
 		}
 	}
@@ -816,7 +945,7 @@ func (s *Store) deliverOneWebPush(ctx context.Context, cfg webPushConfig, item p
 		}
 		attempts++
 		reqCtx, cancel := context.WithTimeout(ctx, defaultWebPushHTTPTimeout)
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, item.endpoint, bytes.NewReader([]byte(item.payloadJSON)))
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(payload))
 		if err != nil {
 			cancel()
 			_, _ = s.db.ExecContext(ctx, `UPDATE web_push_deliveries
@@ -824,7 +953,8 @@ func (s *Store) deliverOneWebPush(ctx context.Context, cfg webPushConfig, item p
 				WHERE delivery_id = ?`, webPushDeliveryFailed, attempts, err.Error(), nowStr(), item.deliveryID)
 			return
 		}
-		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set("Content-Encoding", "aes128gcm")
 		req.Header.Set("TTL", "86400")
 		req.Header.Set("Urgency", "normal")
 		if authHeader != "" {
@@ -958,7 +1088,12 @@ func signVAPIDAuthHeader(endpoint, subject, publicKey, privateKey string, now ti
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return "", errors.New("invalid push endpoint URL for VAPID audience")
 	}
-	aud := u.Scheme + "://" + u.Host
+	host := strings.ToLower(u.Host)
+	// RFC 8292 binds the JWT to the serialized origin, which omits the default port.
+	if (u.Scheme == "https" && u.Port() == "443") || (u.Scheme == "http" && u.Port() == "80") {
+		host = strings.TrimSuffix(host, ":"+u.Port())
+	}
+	aud := u.Scheme + "://" + host
 	headerJSON, err := json.Marshal(struct {
 		Typ string `json:"typ"`
 		Alg string `json:"alg"`

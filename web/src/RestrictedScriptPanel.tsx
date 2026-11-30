@@ -35,7 +35,12 @@ export function RestrictedScriptPanel({ projectId, onArtifactPublished }: {
 }) {
   const locale = useLocale()
   const id = useId()
-  const [open, setOpen] = useState(false)
+  const [linkedRunId] = useState(() => {
+    if (typeof window === 'undefined') return null
+    const query = new URLSearchParams(window.location.search)
+    return query.get('project') === projectId ? query.get('scriptRun') : null
+  })
+  const [open, setOpen] = useState(Boolean(linkedRunId))
   const [configured, setConfigured] = useState(false)
   const [limits, setLimits] = useState<ScriptRunLimits>()
   const [runs, setRuns] = useState<ScriptRun[]>([])
@@ -54,9 +59,12 @@ export function RestrictedScriptPanel({ projectId, onArtifactPublished }: {
   const [publishErrors, setPublishErrors] = useState<Record<string, string>>({})
   const pendingRequestId = useRef('')
   const mutationController = useRef<AbortController | null>(null)
+  const linkedRunCard = useRef<HTMLLIElement>(null)
+  const hasFocusedLinkedRun = useRef(false)
 
   const pythonFiles = useMemo(() => files.filter(({ path }) => /\.py$/i.test(path)), [files])
   const activeRun = useMemo(() => runs.find((run) => isScriptRunActive(run.status)), [runs])
+  const hasLinkedRun = runs.some((run) => run.runId === linkedRunId)
 
   const loadAll = useCallback(async (signal: AbortSignal) => {
     setLoading(true)
@@ -74,12 +82,16 @@ export function RestrictedScriptPanel({ projectId, onArtifactPublished }: {
       const pyFiles = filesResult.items.filter(({ path }) => /\.py$/i.test(path))
       setScriptVersionId((current) => pyFiles.some(({ versionId }) => versionId === current) ? current : (pyFiles[0]?.versionId ?? ''))
       setInputVersionId((current) => filesResult.items.some(({ versionId }) => versionId === current) ? current : '')
+      if (linkedRunId && !runsResult.items.some((run) => run.runId === linkedRunId)) {
+        const linkedRun = await getScriptRun(projectId, linkedRunId, signal)
+        if (!signal.aborted) setRuns((current) => mergeRun(current, linkedRun))
+      }
     } catch (cause: unknown) {
       if (!signal.aborted) setLoadError(errorMessage(cause))
     } finally {
       if (!signal.aborted) setLoading(false)
     }
-  }, [projectId])
+  }, [projectId, linkedRunId])
 
   useEffect(() => {
     setRuns([])
@@ -100,6 +112,15 @@ export function RestrictedScriptPanel({ projectId, onArtifactPublished }: {
     void loadAll(controller.signal)
     return () => controller.abort()
   }, [open, loadAll])
+
+  useEffect(() => {
+    if (!open || !hasLinkedRun || hasFocusedLinkedRun.current) return
+    const card = linkedRunCard.current
+    if (!card) return
+    hasFocusedLinkedRun.current = true
+    card.scrollIntoView({ block: 'nearest' })
+    card.focus({ preventScroll: true })
+  }, [open, hasLinkedRun])
 
   useEffect(() => {
     if (!open || !activeRun) return
@@ -292,7 +313,9 @@ export function RestrictedScriptPanel({ projectId, onArtifactPublished }: {
               {runs.map((run) => {
                 const active = isScriptRunActive(run.status)
                 return (
-                  <li key={run.runId} className="task-card" data-script-run-id={run.runId} data-script-run-status={run.status}>
+                  <li key={run.runId} className="task-card" data-script-run-id={run.runId} data-script-run-status={run.status}
+                    ref={run.runId === linkedRunId ? linkedRunCard : undefined}
+                    tabIndex={run.runId === linkedRunId ? -1 : undefined}>
                     <div className="task-card-header">
                       <div className="task-status" role="status">
                         <strong>{scriptRunStatusLabels[run.status]}</strong>
