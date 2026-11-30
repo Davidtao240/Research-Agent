@@ -111,7 +111,12 @@ func Open(dataDir string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate database: %w", err)
 	}
-	return &Store{db: db, objectsDir: objectsDir, turns: turnWorkers{active: make(map[string]context.CancelFunc)}}, nil
+	store := &Store{db: db, objectsDir: objectsDir, turns: turnWorkers{active: make(map[string]context.CancelFunc)}}
+	if err := store.importLegacyLatexPDFs(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("import legacy LaTeX artifacts: %w", err)
+	}
+	return store, nil
 }
 
 func workspaceSQLiteURI(filename, options string) string {
